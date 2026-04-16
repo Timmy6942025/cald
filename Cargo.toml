@@ -1,6 +1,6 @@
 [package]
 name = "cald"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "The mpd for your CalDAV calendars — lightweight daemon + CLI"
 license = "MIT"
@@ -13,8 +13,8 @@ name = "cald"
 path = "src/main.rs"
 
 [dependencies]
-# Async runtime
-tokio = { version = "1", features = ["full"] }
+# Async runtime (only needed features)
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
 
 # HTTP client
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
@@ -39,12 +39,13 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Desktop notifications
 notify-rust = "4"
 
-# TUI (optional)
+# TUI
 ratatui = "0.29"
 crossterm = "0.28"
 
 # Date/time handling
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
 
 # UUID generation for new events
 uuid = { version = "1", features = ["v4"] }

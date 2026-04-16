@@ -1,7 +1,7 @@
 //! Optional TUI for interactive agenda viewing
 
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event as CEvent, KeyCode},
+    event::{self, DisableMouseCapture, EnableMouseCapture, Event as CEvent, KeyCode, KeyEvent, MouseEvent, MouseEventKind},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -20,6 +20,9 @@ use crate::config;
 use crate::db;
 use crate::models::Event;
 
+/// Number of events to scroll per PageUp/PageDown
+const PAGE_SIZE: usize = 10;
+
 pub fn run_tui() -> Result<(), Box<dyn std::error::Error>> {
     // Setup terminal
     enable_raw_mode()?;
@@ -35,42 +38,34 @@ pub fn run_tui() -> Result<(), Box<dyn std::error::Error>> {
     let mut list_state = ListState::default();
     list_state.select(Some(0));
 
+    // View mode: 0 = week, 1 = today, 2 = all upcoming
+    let mut view_mode: u8 = 0;
+
     // Main loop
     loop {
-        terminal.draw(|f| ui(f, &events, &mut list_state))?;
+        terminal.draw(|f| ui(f, &events, &mut list_state, view_mode))?;
 
         // Handle input
         if crossterm::event::poll(Duration::from_millis(250))? {
-            if let CEvent::Key(key) = event::read()? {
-                match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => break,
-                    KeyCode::Down => {
-                        let selected = list_state.selected().unwrap_or(0);
-                        if selected < events.len().saturating_sub(1) {
-                            list_state.select(Some(selected + 1));
-                        }
+            match event::read()? {
+                CEvent::Key(key) => {
+                    let result = handle_key(key, &events, &mut list_state, &mut view_mode);
+                    if result.is_none() {
+                        break;
                     }
-                    KeyCode::Up => {
-                        let selected = list_state.selected().unwrap_or(0);
-                        if selected > 0 {
-                            list_state.select(Some(selected - 1));
-                        }
+                    // result is Some(Some(usize)) or Some(None)
+                    if let Some(idx) = result.flatten() {
+                        list_state.select(Some(idx));
                     }
-                    KeyCode::Char('r') => {
-                        // Refresh events from DB
-                        match db::get_week_events(&conn) {
-                            Ok(new_events) => {
-                                events = new_events;
-                                // Keep selection in bounds
-                                if list_state.selected().unwrap_or(0) >= events.len() {
-                                    list_state.select(Some(events.len().saturating_sub(1)));
-                                }
-                            }
-                            Err(_) => {} // Keep current events on error
-                        }
+                    // Reload events if view mode changed (255 = no reload needed)
+                    if view_mode != 255 {
+                        reload_events(&conn, &mut events, &mut list_state, view_mode);
                     }
-                    _ => {}
                 }
+                CEvent::Mouse(mouse) => {
+                    handle_mouse(mouse, &events, &mut list_state);
+                }
+                _ => {}
             }
         }
     }
@@ -87,10 +82,116 @@ pub fn run_tui() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Handle a key event. Returns None to quit, Some(idx) for the new selection.
+/// Sets view_mode to 255 when no reload is needed.
+fn handle_key(key: KeyEvent, events: &[Event], list_state: &mut ListState, view_mode: &mut u8) -> Option<Option<usize>> {
+    match key.code {
+        KeyCode::Char('q') | KeyCode::Esc => None,
+        // Vim-style navigation
+        KeyCode::Char('j') | KeyCode::Down => {
+            let selected = list_state.selected().unwrap_or(0);
+            Some(Some((selected + 1).min(events.len().saturating_sub(1))))
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            let selected = list_state.selected().unwrap_or(0);
+            Some(Some(selected.saturating_sub(1)))
+        }
+        KeyCode::Char('G') | KeyCode::End => {
+            Some(Some(events.len().saturating_sub(1)))
+        }
+        KeyCode::Char('g') | KeyCode::Home => {
+            Some(Some(0))
+        }
+        KeyCode::PageDown => {
+            let selected = list_state.selected().unwrap_or(0);
+            Some(Some((selected + PAGE_SIZE).min(events.len().saturating_sub(1))))
+        }
+        KeyCode::PageUp => {
+            let selected = list_state.selected().unwrap_or(0);
+            Some(Some(selected.saturating_sub(PAGE_SIZE)))
+        }
+        KeyCode::Char('r') => {
+            // Reload events (keep same view)
+            Some(Some(list_state.selected().unwrap_or(0)))
+            // view_mode stays the same; reload will happen in main loop
+        }
+        // View switching
+        KeyCode::Char('1') => {
+            *view_mode = 0; // week view
+            Some(Some(0))
+        }
+        KeyCode::Char('2') => {
+            *view_mode = 1; // today view
+            Some(Some(0))
+        }
+        KeyCode::Char('3') => {
+            *view_mode = 2; // upcoming (7 days) view
+            Some(Some(0))
+        }
+        _ => {
+            *view_mode = 255; // no reload needed
+            Some(list_state.selected())
+        }
+    }
+}
+
+/// Handle a mouse event (click to select)
+fn handle_mouse(mouse: MouseEvent, events: &[Event], list_state: &mut ListState) {
+    match mouse.kind {
+        MouseEventKind::ScrollDown => {
+            let selected = list_state.selected().unwrap_or(0);
+            if selected < events.len().saturating_sub(1) {
+                list_state.select(Some(selected + 1));
+            }
+        }
+        MouseEventKind::ScrollUp => {
+            let selected = list_state.selected().unwrap_or(0);
+            if selected > 0 {
+                list_state.select(Some(selected - 1));
+            }
+        }
+        MouseEventKind::Down(_button) => {
+            // Calculate which event was clicked based on row position
+            // The event list starts at row 3 (after header)
+            let clicked_row = mouse.row as usize;
+            // Header is 3 rows, so event list starts at row 3
+            if clicked_row >= 3 {
+                let idx = clicked_row.saturating_sub(3);
+                if idx < events.len() {
+                    list_state.select(Some(idx));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Reload events from the database based on the current view mode
+fn reload_events(conn: &rusqlite::Connection, events: &mut Vec<Event>, list_state: &mut ListState, view_mode: u8) {
+    let new_events = match view_mode {
+        0 => db::get_week_events(conn),
+        1 => db::get_today_events(conn),
+        2 => db::get_week_events(conn), // could extend to more days
+        _ => db::get_week_events(conn),
+    };
+
+    match new_events {
+        Ok(evts) => {
+            *events = evts;
+            // Keep selection in bounds
+            if list_state.selected().unwrap_or(0) >= events.len() {
+                list_state.select(Some(events.len().saturating_sub(1)));
+            }
+        }
+        Err(_) => {} // Keep current events on error
+    }
+}
+
 fn ui(
     f: &mut Frame,
     events: &[Event],
     list_state: &mut ListState,
+    view_mode: u8,
 ) {
     let size = f.area();
 
@@ -99,22 +200,29 @@ fn ui(
         .constraints([
             Constraint::Length(3),  // Header
             Constraint::Min(5),    // Event list
-            Constraint::Length(7), // Detail pane
+            Constraint::Length(8), // Detail pane
         ])
         .split(size);
 
     // Header
+    let view_label = match view_mode {
+        0 => "Week",
+        1 => "Today",
+        2 => "Upcoming",
+        _ => "Week",
+    };
+
     let title = Paragraph::new(Line::from(vec![
         Span::styled(
             " 📅 CalD ",
             Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            "Agenda",
-            Style::default().fg(Color::White),
+            format!("{} ", view_label),
+            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            "  [q]uit  [↑↓]nav  [r]efresh ",
+            " [q]uit [j/k]↓↑ [G/g]end/home [PgDn/PgUp]page [1]week [2]today [3]upcoming [r]efresh",
             Style::default().fg(Color::DarkGray),
         ),
     ]))
@@ -149,10 +257,18 @@ fn ui(
                 Style::default().fg(Color::White)
             };
 
+            // Show recurring indicator
+            let recurring_marker = if evt.rrule.is_some() {
+                "🔄 "
+            } else {
+                ""
+            };
+
             ListItem::new(Line::from(vec![
                 Span::styled(format!("{} ", marker), Style::default()),
                 Span::styled(format!("{:12} ", time_str), Style::default().fg(Color::Cyan)),
                 Span::styled(evt.summary.clone(), style),
+                Span::styled(recurring_marker.to_string(), Style::default().fg(Color::Magenta)),
             ]))
         })
         .collect();
@@ -161,7 +277,7 @@ fn ui(
         .block(
             Block::default()
                 .borders(Borders::NONE)
-                .title("Events this week"),
+                .title(format!("Events ({})", events.len())),
         )
         .highlight_style(
             Style::default()
@@ -176,26 +292,48 @@ fn ui(
     let detail_text = if let Some(evt) = events.get(selected_idx) {
         let mut lines = vec![
             Line::from(vec![
-                Span::styled("Summary: ", Style::default().fg(Color::Cyan)),
+                Span::styled("Summary:   ", Style::default().fg(Color::Cyan)),
                 Span::raw(&evt.summary),
             ]),
             Line::from(vec![
-                Span::styled("Time:     ", Style::default().fg(Color::Cyan)),
+                Span::styled("Time:       ", Style::default().fg(Color::Cyan)),
                 Span::raw(evt.format_time_range()),
             ]),
         ];
         if let Some(loc) = &evt.location {
             lines.push(Line::from(vec![
-                Span::styled("Location: ", Style::default().fg(Color::Cyan)),
+                Span::styled("Location:   ", Style::default().fg(Color::Cyan)),
                 Span::raw(loc),
             ]));
         }
         if let Some(desc) = &evt.description {
+            // Truncate long descriptions
+            let display_desc = if desc.len() > 200 {
+                format!("{}...", &desc[..200])
+            } else {
+                desc.clone()
+            };
             lines.push(Line::from(vec![
-                Span::styled("Details:  ", Style::default().fg(Color::Cyan)),
-                Span::raw(desc),
+                Span::styled("Details:    ", Style::default().fg(Color::Cyan)),
+                Span::raw(display_desc),
             ]));
         }
+        if let Some(rrule) = &evt.rrule {
+            lines.push(Line::from(vec![
+                Span::styled("Recurring:  ", Style::default().fg(Color::Cyan)),
+                Span::styled(rrule, Style::default().fg(Color::Magenta)),
+            ]));
+        }
+        if let Some(tzid) = &evt.tzid {
+            lines.push(Line::from(vec![
+                Span::styled("Timezone:   ", Style::default().fg(Color::Cyan)),
+                Span::raw(tzid),
+            ]));
+        }
+        lines.push(Line::from(vec![
+            Span::styled("UID:        ", Style::default().fg(Color::DarkGray)),
+            Span::styled(&evt.uid, Style::default().fg(Color::DarkGray)),
+        ]));
         lines
     } else {
         vec![Line::from(Span::styled(

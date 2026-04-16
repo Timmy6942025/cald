@@ -65,6 +65,42 @@ enum Commands {
         all_day: bool,
     },
 
+    /// Delete an event by UID
+    Delete {
+        /// Event UID to delete (use `cald search` to find UIDs)
+        uid: String,
+
+        /// Delete from the CalDAV server as well (not just local cache)
+        #[arg(short, long)]
+        remote: bool,
+    },
+
+    /// Edit an existing event
+    Edit {
+        /// Event UID to edit (use `cald search` to find UIDs)
+        uid: String,
+
+        /// New summary/title
+        #[arg(short, long)]
+        summary: Option<String>,
+
+        /// New start time
+        #[arg(short, long)]
+        start: Option<String>,
+
+        /// New end time
+        #[arg(short, long)]
+        end: Option<String>,
+
+        /// New location
+        #[arg(short, long)]
+        location: Option<String>,
+
+        /// Push changes to the CalDAV server
+        #[arg(short, long)]
+        remote: bool,
+    },
+
     /// Search events by text
     Search {
         /// Search query
@@ -122,6 +158,15 @@ async fn main() {
             calendar.as_deref(),
             all_day,
         ),
+        Commands::Delete { uid, remote } => cli::cmd_delete(&uid, remote),
+        Commands::Edit {
+            uid,
+            summary,
+            start,
+            end,
+            location,
+            remote,
+        } => cli::cmd_edit(&uid, summary.as_deref(), start.as_deref(), end.as_deref(), location.as_deref(), remote),
         Commands::Search { query } => cli::cmd_search(&query),
         Commands::Status => cli::cmd_status(),
         Commands::Sync => cli::cmd_sync(),

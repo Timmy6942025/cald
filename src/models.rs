@@ -25,6 +25,9 @@ pub struct Config {
     /// Accept self-signed/invalid TLS certificates (for self-hosted servers)
     #[serde(default)]
     pub allow_invalid_certs: bool,
+    /// Maximum number of RRULE occurrences to expand per event (default: 100)
+    #[serde(default = "default_rrule_limit")]
+    pub rrule_limit: usize,
 }
 
 fn default_sync_interval() -> u64 {
@@ -35,6 +38,9 @@ fn default_notify_minutes() -> i64 {
 }
 fn default_true() -> bool {
     true
+}
+fn default_rrule_limit() -> usize {
+    100
 }
 
 impl Default for Config {
@@ -48,6 +54,7 @@ impl Default for Config {
             notifications: true,
             calendars: Vec::new(),
             allow_invalid_certs: false,
+            rrule_limit: 100,
         }
     }
 }
@@ -62,17 +69,20 @@ pub struct Calendar {
     pub ctag: Option<String>,
 }
 
-/// A cached calendar event
+/// A cached calendar event (may be a recurring instance)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
+    /// iCal UID (for recurring instances: `{base_uid}_{start_ts}`)
     pub uid: String,
+    /// The original iCal UID (same as uid for non-recurring events)
+    pub base_uid: String,
     pub calendar_id: String,
     pub summary: String,
     pub description: Option<String>,
     pub location: Option<String>,
-    /// Start time as UNIX timestamp
+    /// Start time as UNIX timestamp (UTC)
     pub start_time: i64,
-    /// End time as UNIX timestamp
+    /// End time as UNIX timestamp (UTC)
     pub end_time: i64,
     /// Whether this is an all-day event
     pub all_day: bool,
@@ -80,21 +90,29 @@ pub struct Event {
     pub etag: Option<String>,
     /// Raw iCal data
     pub ical_data: String,
+    /// RRULE string (e.g., "FREQ=WEEKLY;BYDAY=MO,WE,FR"), empty if non-recurring
+    pub rrule: Option<String>,
+    /// TZID of the original event (e.g., "America/New_York")
+    pub tzid: Option<String>,
     /// Locally modified, needs push to server
     pub needs_sync: bool,
-    /// Notification already sent for this event
+    /// Notification already sent for this event instance
     pub notified: bool,
 }
 
 impl Event {
     /// Get the start time as a local DateTime
     pub fn start_local(&self) -> DateTime<Local> {
-        Local.timestamp_opt(self.start_time, 0).single().unwrap_or_else(|| Local::now())
+        Local.timestamp_opt(self.start_time, 0)
+            .single()
+            .unwrap_or_else(Local::now)
     }
 
     /// Get the end time as a local DateTime
     pub fn end_local(&self) -> DateTime<Local> {
-        Local.timestamp_opt(self.end_time, 0).single().unwrap_or_else(|| Local::now())
+        Local.timestamp_opt(self.end_time, 0)
+            .single()
+            .unwrap_or_else(Local::now)
     }
 
     /// Format the time range for display
@@ -126,10 +144,14 @@ impl Event {
     }
 
     /// Check if this event is today
-    #[allow(dead_code)]
     pub fn is_today(&self) -> bool {
         let today = Local::now().date_naive();
         self.start_local().date_naive() == today || self.end_local().date_naive() == today
+    }
+
+    /// Check if this is a recurring event instance (not the original)
+    pub fn is_recurring_instance(&self) -> bool {
+        self.uid != self.base_uid
     }
 }
 
@@ -147,7 +169,7 @@ impl SyncState {
     pub fn last_sync_formatted(&self) -> String {
         match self.last_sync {
             Some(ts) => {
-                let dt = Local.timestamp_opt(ts, 0).single().unwrap_or_else(|| Local::now());
+                let dt = Local.timestamp_opt(ts, 0).single().unwrap_or_else(Local::now);
                 dt.format("%Y-%m-%d %H:%M:%S").to_string()
             }
             None => "Never".to_string(),
@@ -165,4 +187,6 @@ pub struct ParsedIcalEvent {
     pub start_time: Option<i64>,
     pub end_time: Option<i64>,
     pub all_day: bool,
+    pub rrule: Option<String>,
+    pub tzid: Option<String>,
 }

@@ -45,7 +45,6 @@ pub fn load_config() -> Result<Config, Box<dyn std::error::Error>> {
 }
 
 /// Save config to disk, creating directories as needed
-#[allow(dead_code)]
 pub fn save_config(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
     let dir = config_dir();
     fs::create_dir_all(&dir)?;
@@ -65,10 +64,15 @@ pub fn generate_template() -> String {
         notifications: true,
         calendars: vec![],
         allow_invalid_certs: false,
+        rrule_limit: 100,
     };
+    let toml_str = toml::to_string_pretty(&config).unwrap_or_else(|e| {
+        eprintln!("Warning: failed to serialize default config: {}", e);
+        String::new()
+    });
     format!(
         "# CalD Configuration\n# See https://github.com/cald/cald for docs\n\n{}",
-        toml::to_string_pretty(&config).unwrap()
+        toml_str
     )
 }
 
@@ -86,7 +90,6 @@ pub fn create_default_config() -> Result<PathBuf, Box<dyn std::error::Error>> {
 }
 
 /// Well-known CalDAV URL patterns for auto-detection
-#[allow(dead_code)]
 pub fn detect_caldav_url(server: &str) -> Option<String> {
     // Common CalDAV endpoints
     let patterns = [
