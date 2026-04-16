@@ -1,0 +1,17 @@
+[Unit]
+Description=CalD — Calendar Daemon
+Documentation=https://github.com/cald/cald
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/cald daemon
+Restart=on-failure
+RestartSec=10
+Environment=RUST_LOG=cald=info
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,59 @@
+[package]
+name = "cald"
+version = "0.1.0"
+edition = "2021"
+description = "The mpd for your CalDAV calendars — lightweight daemon + CLI"
+license = "MIT"
+repository = "https://github.com/cald/cald"
+keywords = ["caldav", "calendar", "daemon", "cli", "sync"]
+categories = ["command-line-utilities", "date-and-time"]
+
+[[bin]]
+name = "cald"
+path = "src/main.rs"
+
+[dependencies]
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+
+# HTTP client
+reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
+
+# XML parsing for CalDAV
+quick-xml = { version = "0.36", features = ["serialize"] }
+
+# SQLite cache
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# CLI
+clap = { version = "4", features = ["derive"] }
+
+# Config
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Desktop notifications
+notify-rust = "4"
+
+# TUI (optional)
+ratatui = "0.29"
+crossterm = "0.28"
+
+# Date/time handling
+chrono = { version = "0.4", features = ["serde"] }
+
+# UUID generation for new events
+uuid = { version = "1", features = ["v4"] }
+
+# Directory paths
+dirs = "5"
+
+[profile.release]
+lto = true
+strip = true
+opt-level = "s"
+codegen-units = 1
