@@ -73,6 +73,11 @@ pub fn cmd_add(
     calendar: Option<&str>,
     all_day: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Input validation
+    if summary.trim().is_empty() {
+        return Err("Event summary cannot be empty".into());
+    }
+
     let db_path = config::db_path();
     let conn = db::open_db(&db_path)?;
 
@@ -92,14 +97,20 @@ pub fn cmd_add(
                         Some(t)
                     }
                 })
-                .unwrap_or(now + chrono::Duration::hours(1));
+                .unwrap_or_else(|| now + chrono::Duration::hours(1));
             next_hour.timestamp()
         }
     };
 
     // Parse end time (default: 1 hour after start)
     let end_ts = match end {
-        Some(e) => parse_datetime(e)?,
+        Some(e) => {
+            let parsed = parse_datetime(e)?;
+            if !all_day && parsed <= start_ts {
+                return Err("End time must be after start time".into());
+            }
+            parsed
+        }
         None => {
             if all_day {
                 start_ts + 86400
@@ -129,6 +140,7 @@ pub fn cmd_add(
 
     let event = Event {
         uid: uid.clone(),
+        base_uid: uid.clone(),
         calendar_id: target_cal.id.clone(),
         summary: summary.to_string(),
         description: None,
@@ -138,6 +150,8 @@ pub fn cmd_add(
         all_day,
         etag: None,
         ical_data,
+        rrule: None,
+        tzid: None,
         needs_sync: true,
         notified: false,
     };
@@ -169,6 +183,150 @@ pub fn cmd_add(
     );
     if let Some(loc) = location {
         println!("  📍 {}", loc);
+    }
+
+    Ok(())
+}
+
+/// Delete an event by UID
+pub fn cmd_delete(uid: &str, remote: bool) -> Result<(), Box<dyn std::error::Error>> {
+    if uid.trim().is_empty() {
+        return Err("Event UID cannot be empty".into());
+    }
+
+    let db_path = config::db_path();
+    let conn = db::open_db(&db_path)?;
+
+    // Check if event exists
+    let event = db::get_event_by_uid(&conn, uid)?
+        .ok_or_else(|| format!("Event '{}' not found", uid))?;
+
+    // If --remote flag or event has an etag, try to delete from server too
+    if remote || event.etag.is_some() {
+        if let Some(etag) = &event.etag {
+            let cal = db::get_calendar_by_id(&conn, &event.calendar_id)?;
+            if let Some(cal) = cal {
+                let rt = tokio::runtime::Runtime::new()?;
+                rt.block_on(async {
+                    let client = CalDavClient::new(config::load_config()?)?;
+                    match client.delete_event(&cal.url, &event.base_uid, etag).await {
+                        Ok(()) => println!("  ✅ Deleted from server: {}", event.summary),
+                        Err(e) => {
+                            println!("  ⚠️  Deleted locally but failed to delete from server: {}", e);
+                        }
+                    }
+                    Ok::<(), Box<dyn std::error::Error>>(())
+                })?;
+            }
+        } else if remote {
+            println!("  ⚠️  No etag found for event — cannot delete from server (not yet synced)");
+        }
+    }
+
+    // Delete all instances (for recurring events)
+    db::delete_event_by_base_uid(&conn, &event.base_uid)?;
+    println!("  🗑️  Deleted event: {}", event.summary);
+
+    Ok(())
+}
+
+/// Edit an existing event
+pub fn cmd_edit(
+    uid: &str,
+    summary: Option<&str>,
+    start: Option<&str>,
+    end: Option<&str>,
+    location: Option<&str>,
+    remote: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if uid.trim().is_empty() {
+        return Err("Event UID cannot be empty".into());
+    }
+
+    let db_path = config::db_path();
+    let conn = db::open_db(&db_path)?;
+
+    let mut event = db::get_event_by_uid(&conn, uid)?
+        .ok_or_else(|| format!("Event '{}' not found", uid))?;
+
+    let mut changed = false;
+
+    if let Some(new_summary) = summary {
+        if new_summary.trim().is_empty() {
+            return Err("Summary cannot be empty".into());
+        }
+        event.summary = new_summary.to_string();
+        changed = true;
+    }
+
+    if let Some(new_start) = start {
+        let new_ts = parse_datetime(new_start)?;
+        // Validate against existing (or already-updated) end time
+        let effective_end = end.map(|e| parse_datetime(e)).transpose()?.unwrap_or(event.end_time);
+        if !event.all_day && new_ts >= effective_end {
+            return Err("Start time must be before end time".into());
+        }
+        event.start_time = new_ts;
+        changed = true;
+    }
+
+    if let Some(new_end) = end {
+        let new_ts = parse_datetime(new_end)?;
+        if !event.all_day && new_ts <= event.start_time {
+            return Err("End time must be after start time".into());
+        }
+        event.end_time = new_ts;
+        changed = true;
+    }
+
+    if let Some(new_location) = location {
+        event.location = if new_location.is_empty() {
+            None
+        } else {
+            Some(new_location.to_string())
+        };
+        changed = true;
+    }
+
+    if !changed {
+        println!("  No changes specified. Use --summary, --start, --end, or --location.");
+        return Ok(());
+    }
+
+    // Regenerate iCal data with updated fields
+    event.ical_data = ical_parse::generate_ical_event(
+        &event.base_uid,
+        &event.summary,
+        event.start_time,
+        event.end_time,
+        event.all_day,
+    );
+    event.needs_sync = true;
+
+    db::upsert_event(&conn, &event)?;
+
+    // Try to push to server if --remote flag or event was previously synced
+    if remote || event.etag.is_some() {
+        let cal = db::get_calendar_by_id(&conn, &event.calendar_id)?;
+        if let Some(cal) = cal {
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(async {
+                let client = CalDavClient::new(config::load_config()?)?;
+                match client.create_event(&cal.url, &event).await {
+                    Ok(etag) => {
+                        db::mark_synced(&conn, &event.uid, &etag)?;
+                        println!("  ✅ Updated and synced: {}", event.summary);
+                    }
+                    Err(e) => {
+                        println!("  ⚠️  Updated locally (will sync when daemon runs): {}", e);
+                    }
+                }
+                Ok::<(), Box<dyn std::error::Error>>(())
+            })?;
+        }
+    } else {
+        println!("  ✅ Updated locally: {}", event.summary);
+        println!("     Use --remote to push to server, or run daemon to sync later.");
     }
 
     Ok(())
@@ -244,7 +402,7 @@ pub fn cmd_sync() -> Result<(), Box<dyn std::error::Error>> {
 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
-        let client = CalDavClient::new(cfg)?;
+        let client = CalDavClient::new(cfg.clone())?;
 
         // Discover calendars
         let home_set = client.discover_home_set().await?;
@@ -263,14 +421,35 @@ pub fn cmd_sync() -> Result<(), Box<dyn std::error::Error>> {
             println!("    • {}", cal.name);
         }
 
-        // Sync events
+        // Sync events with RRULE expansion
         let mut total = 0;
         for cal in &calendars {
             print!("  Syncing {}...", cal.name);
-            match client.sync_calendar(cal, &conn).await {
-                Ok(count) => {
-                    println!(" {} events", count);
-                    total += count;
+            match client.sync_calendar_fetch(&cal.url).await {
+                Ok(responses) => {
+                    let mut cal_count = 0;
+                    for resp in &responses {
+                        let events = crate::caldav::parse_ical_events_with_limit(
+                            &resp.ical_data, &cal.id, cfg.rrule_limit,
+                        );
+                        if events.len() == 1 && events[0].rrule.is_none() {
+                            let mut evt = events.into_iter().next().unwrap();
+                            evt.etag = Some(resp.etag.clone());
+                            evt.ical_data = resp.ical_data.clone();
+                            db::upsert_event_preserving_sync(&conn, &evt)?;
+                            cal_count += 1;
+                        } else if let Some(base_uid) = events.first().map(|e| e.base_uid.clone()) {
+                            let mut expanded = events;
+                            for evt in &mut expanded {
+                                evt.etag = Some(resp.etag.clone());
+                                evt.ical_data = resp.ical_data.clone();
+                            }
+                            db::replace_event_instances(&conn, &base_uid, &expanded)?;
+                            cal_count += expanded.len();
+                        }
+                    }
+                    println!(" {} events", cal_count);
+                    total += cal_count;
                 }
                 Err(e) => {
                     println!(" FAILED: {}", e);
@@ -369,9 +548,12 @@ fn print_event(evt: &Event) {
         "🟢"
     };
 
+    let recurring = if evt.is_recurring_instance() { "🔄 " } else { "" };
+
     println!(
-        "  {} {}  {}",
+        "  {} {}{}  {}",
         marker,
+        recurring,
         evt.format_time_range(),
         evt.summary
     );
@@ -402,8 +584,10 @@ fn parse_datetime(input: &str) -> Result<i64, Box<dyn std::error::Error>> {
         let time_part = input.strip_prefix("tomorrow").unwrap().trim();
         let date = (now + chrono::Duration::days(1)).date_naive();
         if time_part.is_empty() {
-            let dt = date.and_hms_opt(9, 0, 0).unwrap();
-            return Ok(Local.from_local_datetime(&dt).earliest().unwrap_or(now).timestamp());
+            let dt = date.and_hms_opt(9, 0, 0)
+                .and_then(|d| Local.from_local_datetime(&d).earliest())
+                .unwrap_or(now);
+            return Ok(dt.timestamp());
         }
         return parse_time_on_date(time_part, date);
     }
@@ -415,8 +599,10 @@ fn parse_datetime(input: &str) -> Result<i64, Box<dyn std::error::Error>> {
         if parts.len() > 1 {
             return parse_time_on_date(parts[1].trim(), date);
         }
-        let dt = date.and_hms_opt(9, 0, 0).unwrap();
-        return Ok(Local.from_local_datetime(&dt).earliest().unwrap_or(now).timestamp());
+        let dt = date.and_hms_opt(9, 0, 0)
+            .and_then(|d| Local.from_local_datetime(&d).earliest())
+            .unwrap_or(now);
+        return Ok(dt.timestamp());
     }
 
     // Just a time today: "3pm", "15:00", "9:30am"
@@ -432,7 +618,12 @@ fn parse_time_on_date(
     // Try HH:MM (24h)
     if let Ok(t) = chrono::NaiveTime::parse_from_str(time_str, "%H:%M") {
         let dt = date.and_time(t);
-        return Ok(Local.from_local_datetime(&dt).earliest().unwrap_or(now).timestamp());
+        return Ok(
+            Local.from_local_datetime(&dt)
+                .earliest()
+                .unwrap_or(now)
+                .timestamp()
+        );
     }
 
     // Try H:MMam/pm or Ham/pm
@@ -451,20 +642,23 @@ fn parse_time_on_date(
 
     let time_part = time_part.trim();
 
-    let mut hour: u32 = if time_part.contains(':') {
+    if time_part.contains(':') {
         let parts: Vec<&str> = time_part.split(':').collect();
         let h: u32 = parts[0].parse()?;
         let m: u32 = parts[1].parse()?;
         let adjusted = adjust_hour(h, ampm);
-        let dt = date.and_hms_opt(adjusted, m, 0).unwrap();
-        return Ok(Local.from_local_datetime(&dt).earliest().unwrap_or(now).timestamp());
-    } else {
-        time_part.parse()?
-    };
+        let dt = date.and_hms_opt(adjusted, m, 0)
+            .and_then(|d| Local.from_local_datetime(&d).earliest())
+            .unwrap_or(now);
+        return Ok(dt.timestamp());
+    }
 
+    let mut hour: u32 = time_part.parse()?;
     hour = adjust_hour(hour, ampm);
-    let dt = date.and_hms_opt(hour, 0, 0).unwrap();
-    Ok(Local.from_local_datetime(&dt).earliest().unwrap_or(now).timestamp())
+    let dt = date.and_hms_opt(hour, 0, 0)
+        .and_then(|d| Local.from_local_datetime(&d).earliest())
+        .unwrap_or(now);
+    Ok(dt.timestamp())
 }
 
 fn adjust_hour(hour: u32, ampm: &str) -> u32 {

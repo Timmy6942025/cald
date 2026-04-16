@@ -176,7 +176,7 @@ impl CalDavClient {
         let event_url = format!(
             "{}/{}.ics",
             calendar_url.trim_end_matches('/'),
-            event.uid
+            event.base_uid
         );
 
         let response = self
@@ -211,7 +211,6 @@ impl CalDavClient {
     }
 
     /// Delete an event from the server
-    #[allow(dead_code)]
     pub async fn delete_event(
         &self,
         calendar_url: &str,
@@ -243,7 +242,6 @@ impl CalDavClient {
     }
 
     /// Test connection to the CalDAV server
-    #[allow(dead_code)]
     pub async fn test_connection(&self) -> Result<bool, Box<dyn std::error::Error>> {
         let url = format!("{}/.well-known/caldav", self.base_url);
         let response = self
@@ -256,6 +254,27 @@ impl CalDavClient {
             .await?;
 
         Ok(response.status().is_success() || response.status() == StatusCode::MULTI_STATUS)
+    }
+
+    /// Fetch the sync token for a calendar (for incremental sync)
+    pub async fn get_sync_token(
+        &self,
+        calendar_url: &str,
+    ) -> Result<Option<String>, Box<dyn std::error::Error>> {
+        let body = self.propfind(calendar_url, &xml::propfind_sync_token()).await?;
+        Ok(xml::parse_sync_token(&body))
+    }
+
+    /// Perform an incremental sync using a sync-token
+    pub async fn sync_collection(
+        &self,
+        calendar_url: &str,
+        sync_token: &str,
+    ) -> Result<Vec<xml::EventResponse>, Box<dyn std::error::Error>> {
+        let query = xml::sync_collection(sync_token);
+        let body = self.report(calendar_url, &query).await?;
+        let responses = xml::parse_events(&body, &self.base_url);
+        Ok(responses)
     }
 
     // ── Internal HTTP methods ──

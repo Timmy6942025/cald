@@ -67,7 +67,6 @@ pub fn calendar_query(start: &str, end: &str) -> String {
 }
 
 /// PROPFIND for sync-token based incremental sync
-#[allow(dead_code)]
 pub fn propfind_sync_token() -> String {
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
@@ -83,7 +82,6 @@ pub fn propfind_sync_token() -> String {
 }
 
 /// REPORT sync-collection for incremental changes
-#[allow(dead_code)]
 pub fn sync_collection(sync_token: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
@@ -263,8 +261,7 @@ pub fn parse_calendars(xml: &str, base_url: &str) -> Vec<CalendarResponse> {
 /// Parsed event from REPORT calendar-query response
 #[derive(Debug, Clone)]
 pub struct EventResponse {
-    /// Event URL on the server (used for future DELETE/PUT operations)
-    #[allow(dead_code)]
+    /// Event URL on the server (used for DELETE/PUT operations)
     pub href: String,
     pub etag: String,
     pub ical_data: String,
@@ -365,7 +362,6 @@ pub fn parse_events(xml: &str, base_url: &str) -> Vec<EventResponse> {
 }
 
 /// Parse sync-token from a response
-#[allow(dead_code)]
 pub fn parse_sync_token(xml: &str) -> Option<String> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
