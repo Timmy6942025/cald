@@ -167,7 +167,10 @@ impl CalDavClient {
         Ok(count)
     }
 
-    /// Create a new event on the server
+    /// Create or update an event on the server
+    ///
+    /// If the event has an etag, sends If-Match for an update;
+    /// otherwise sends If-None-Match for a new create.
     pub async fn create_event(
         &self,
         calendar_url: &str,
@@ -179,15 +182,21 @@ impl CalDavClient {
             event.uid
         );
 
-        let response = self
+        let mut req = self
             .client
             .put(&event_url)
             .header("Content-Type", "text/calendar; charset=utf-8")
-            .header("If-None-Match", "*")
             .basic_auth(&self.config.username, Some(&self.config.password))
-            .body(event.ical_data.clone())
-            .send()
-            .await?;
+            .body(event.ical_data.clone());
+
+        // Use If-Match for updates (event has etag), If-None-Match for creates
+        if let Some(etag) = &event.etag {
+            req = req.header("If-Match", format!("\"{}\"", etag));
+        } else {
+            req = req.header("If-None-Match", "*");
+        }
+
+        let response = req.send().await?;
 
         let status = response.status();
         if status == StatusCode::CREATED || status == StatusCode::NO_CONTENT {
@@ -198,12 +207,12 @@ impl CalDavClient {
                 .unwrap_or("")
                 .trim_matches('"')
                 .to_string();
-            info!("Created event {} (etag: {})", event.uid, etag);
+            info!("Created/updated event {} (etag: {})", event.uid, etag);
             Ok(etag)
         } else {
             let body = response.text().await.unwrap_or_default();
             Err(format!(
-                "Failed to create event: {} - {}",
+                "Failed to create/update event: {} - {}",
                 status, body
             )
             .into())

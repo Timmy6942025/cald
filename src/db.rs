@@ -194,13 +194,14 @@ pub fn get_today_events(conn: &Connection) -> SqlResult<Vec<Event>> {
     get_events_in_range(conn, start_ts, end_ts)
 }
 
-pub fn get_week_events(conn: &Connection) -> SqlResult<Vec<Event>> {
-    let now = Local::now();
+/// Compute the Monday 00:00:00 – Sunday 23:59:59 timestamp range for the week
+/// containing `now`.
+pub fn week_range(now: chrono::DateTime<Local>) -> (i64, i64) {
     let start_of_week: NaiveDateTime = (now - chrono::Duration::days(now.weekday().num_days_from_monday() as i64))
         .date_naive()
         .and_hms_opt(0, 0, 0)
         .unwrap();
-    let end_of_week: NaiveDateTime = (now + chrono::Duration::days(7 - now.weekday().num_days_from_monday() as i64))
+    let end_of_week: NaiveDateTime = (now + chrono::Duration::days(6 - now.weekday().num_days_from_monday() as i64))
         .date_naive()
         .and_hms_opt(23, 59, 59)
         .unwrap();
@@ -212,6 +213,11 @@ pub fn get_week_events(conn: &Connection) -> SqlResult<Vec<Event>> {
         .latest()
         .unwrap_or(now)
         .timestamp();
+    (start_ts, end_ts)
+}
+
+pub fn get_week_events(conn: &Connection) -> SqlResult<Vec<Event>> {
+    let (start_ts, end_ts) = week_range(Local::now());
     get_events_in_range(conn, start_ts, end_ts)
 }
 
@@ -339,5 +345,102 @@ fn event_from_row(row: &rusqlite::Row<'_>) -> Event {
         ical_data: row.get(9).unwrap_or_default(),
         needs_sync: row.get::<_, i32>(10).unwrap_or(0) != 0,
         notified: row.get::<_, i32>(11).unwrap_or(0) != 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Datelike, Timelike};
+
+    /// Helper: build a Local datetime from a fixed YYYY-MM-DD HH:MM string.
+    fn local_from_str(s: &str) -> chrono::DateTime<Local> {
+        // Parse as a naive datetime then attach the local offset.
+        let naive = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M")
+            .expect("invalid test datetime");
+        Local.from_local_datetime(&naive).earliest().unwrap()
+    }
+
+    /// Assert that week_range returns Monday 00:00 .. Sunday 23:59:59 local.
+    fn assert_week_is_mon_sun(now: chrono::DateTime<Local>) {
+        let (start_ts, end_ts) = week_range(now);
+        let start = Local.timestamp_opt(start_ts, 0).single().unwrap();
+        let end = Local.timestamp_opt(end_ts, 0).single().unwrap();
+
+        // Start must be Monday
+        assert_eq!(
+            start.weekday(),
+            chrono::Weekday::Mon,
+            "week start should be Monday, got {:?} (now={})",
+            start.weekday(),
+            now
+        );
+        assert_eq!(start.hour(), 0);
+        assert_eq!(start.minute(), 0);
+
+        // End must be Sunday
+        assert_eq!(
+            end.weekday(),
+            chrono::Weekday::Sun,
+            "week end should be Sunday, got {:?} (now={})",
+            end.weekday(),
+            now
+        );
+        assert_eq!(end.hour(), 23);
+        assert_eq!(end.minute(), 59);
+
+        // Span should be exactly 7 days (Mon 00:00 to Mon 00:00) = 604800 s,
+        // but we end at Sun 23:59:59 which is 604800 - 1 = 604799 s after start.
+        assert_eq!(end_ts - start_ts, 604799);
+    }
+
+    #[test]
+    fn test_week_range_monday() {
+        // Monday itself
+        let now = local_from_str("2025-07-07 10:00");
+        assert_eq!(now.weekday(), chrono::Weekday::Mon);
+        assert_week_is_mon_sun(now);
+    }
+
+    #[test]
+    fn test_week_range_tuesday() {
+        let now = local_from_str("2025-07-08 14:30");
+        assert_eq!(now.weekday(), chrono::Weekday::Tue);
+        assert_week_is_mon_sun(now);
+    }
+
+    #[test]
+    fn test_week_range_wednesday() {
+        let now = local_from_str("2025-07-09 09:00");
+        assert_eq!(now.weekday(), chrono::Weekday::Wed);
+        assert_week_is_mon_sun(now);
+    }
+
+    #[test]
+    fn test_week_range_thursday() {
+        let now = local_from_str("2025-07-10 18:45");
+        assert_eq!(now.weekday(), chrono::Weekday::Thu);
+        assert_week_is_mon_sun(now);
+    }
+
+    #[test]
+    fn test_week_range_friday() {
+        let now = local_from_str("2025-07-11 12:00");
+        assert_eq!(now.weekday(), chrono::Weekday::Fri);
+        assert_week_is_mon_sun(now);
+    }
+
+    #[test]
+    fn test_week_range_saturday() {
+        let now = local_from_str("2025-07-12 08:15");
+        assert_eq!(now.weekday(), chrono::Weekday::Sat);
+        assert_week_is_mon_sun(now);
+    }
+
+    #[test]
+    fn test_week_range_sunday() {
+        let now = local_from_str("2025-07-13 22:00");
+        assert_eq!(now.weekday(), chrono::Weekday::Sun);
+        assert_week_is_mon_sun(now);
     }
 }

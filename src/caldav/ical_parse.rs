@@ -1,6 +1,7 @@
 //! Parse iCal/VCALENDAR data into structured Event models
 
 use chrono::{Local, NaiveDate, TimeZone, NaiveDateTime, Utc};
+use chrono_tz::Tz;
 use crate::models::{Event, ParsedIcalEvent};
 
 /// Parse raw iCal data into a list of ParsedIcalEvent structs
@@ -46,11 +47,13 @@ pub fn parse_ical_events(ical_data: &str, calendar_id: &str) -> Vec<Event> {
 
             if prop_part.starts_with("DTSTART") {
                 let is_date = prop_part.contains("VALUE=DATE");
-                current.start_time = parse_ical_datetime(value, is_date);
+                let tzid = extract_tzid(prop_part);
+                current.start_time = parse_ical_datetime(value, is_date, tzid.as_deref());
                 current.all_day = is_date;
             } else if prop_part.starts_with("DTEND") {
                 let is_date = prop_part.contains("VALUE=DATE");
-                current.end_time = parse_ical_datetime(value, is_date);
+                let tzid = extract_tzid(prop_part);
+                current.end_time = parse_ical_datetime(value, is_date, tzid.as_deref());
             } else {
                 match prop_part {
                     "UID" => current.uid = value.to_string(),
@@ -85,13 +88,24 @@ fn unfold_lines(input: &str) -> String {
     result
 }
 
+/// Extract TZID from a property like "DTSTART;TZID=America/New_York"
+fn extract_tzid(prop_part: &str) -> Option<String> {
+    for segment in prop_part.split(';') {
+        if let Some(tzid_val) = segment.strip_prefix("TZID=") {
+            // RFC 5545 allows quoted TZID values (e.g., TZID="America/New_York")
+            return Some(tzid_val.trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
 /// Parse an iCal datetime string into a UNIX timestamp.
 /// Handles:
 /// - DATE format: YYYYMMDD
 /// - UTC datetime: YYYYMMDDTHHMMSSZ
 /// - Local datetime: YYYYMMDDTHHMMSS (assumed local timezone)
-/// - TZID-qualified datetimes are treated as local (TZID resolution requires chrono-tz)
-fn parse_ical_datetime(value: &str, is_date: bool) -> Option<i64> {
+/// - TZID-qualified datetimes are resolved using chrono-tz
+fn parse_ical_datetime(value: &str, is_date: bool, tzid: Option<&str>) -> Option<i64> {
     let value = value.trim();
 
     if is_date || value.len() == 8 {
@@ -110,11 +124,15 @@ fn parse_ical_datetime(value: &str, is_date: bool) -> Option<i64> {
         }
     }
 
-    // Local time (assume local timezone)
-    // Note: TZID-qualified times are treated as local. To resolve TZIDs
-    // accurately, add chrono-tz as a dependency and convert using the named
-    // timezone before storing the timestamp.
+    // Try TZID-qualified time first, then fall back to local
     if let Ok(dt) = NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S") {
+        if let Some(tz_name) = tzid {
+            // Resolve TZID using chrono-tz
+            if let Ok(tz) = tz_name.parse::<Tz>() {
+                return Some(tz.from_local_datetime(&dt).earliest()?.timestamp());
+            }
+            // Unknown TZID — fall through to local
+        }
         return Some(Local.from_local_datetime(&dt).earliest()?.timestamp());
     }
 
