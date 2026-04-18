@@ -79,6 +79,14 @@ fn run_migrations(conn: &Connection) -> SqlResult<()> {
         )?;
     }
 
+    // Migration: add sync_token column to calendars if missing
+    let has_sync_token: bool = conn
+        .prepare("SELECT sync_token FROM calendars LIMIT 0")
+        .is_ok();
+    if !has_sync_token {
+        conn.execute_batch("ALTER TABLE calendars ADD COLUMN sync_token TEXT;")?;
+    }
+
     Ok(())
 }
 
@@ -86,17 +94,24 @@ fn run_migrations(conn: &Connection) -> SqlResult<()> {
 
 pub fn upsert_calendar(conn: &Connection, cal: &Calendar) -> SqlResult<()> {
     conn.execute(
-        "INSERT INTO calendars (id, name, url, color, ctag)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(id) DO UPDATE SET name=?2, url=?3, color=?4, ctag=?5",
-        params![cal.id, cal.name, cal.url, cal.color, cal.ctag],
+        "INSERT INTO calendars (id, name, url, color, ctag, sync_token)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(id) DO UPDATE SET name=?2, url=?3, color=?4, ctag=?5, sync_token=?6",
+        params![
+            cal.id,
+            cal.name,
+            cal.url,
+            cal.color,
+            cal.ctag,
+            cal.sync_token
+        ],
     )?;
     Ok(())
 }
 
 pub fn get_calendars(conn: &Connection) -> SqlResult<Vec<Calendar>> {
     let mut stmt =
-        conn.prepare("SELECT id, name, url, color, ctag FROM calendars ORDER BY name")?;
+        conn.prepare("SELECT id, name, url, color, ctag, sync_token FROM calendars ORDER BY name")?;
     let rows = stmt.query_map([], |row| {
         Ok(Calendar {
             id: row.get(0)?,
@@ -104,6 +119,7 @@ pub fn get_calendars(conn: &Connection) -> SqlResult<Vec<Calendar>> {
             url: row.get(2)?,
             color: row.get(3)?,
             ctag: row.get(4)?,
+            sync_token: row.get(5)?,
         })
     })?;
     rows.collect()
@@ -111,7 +127,7 @@ pub fn get_calendars(conn: &Connection) -> SqlResult<Vec<Calendar>> {
 
 pub fn get_calendar_by_id(conn: &Connection, id: &str) -> SqlResult<Option<Calendar>> {
     let mut stmt =
-        conn.prepare("SELECT id, name, url, color, ctag FROM calendars WHERE id = ?1")?;
+        conn.prepare("SELECT id, name, url, color, ctag, sync_token FROM calendars WHERE id = ?1")?;
     let mut rows = stmt.query_map(params![id], |row| {
         Ok(Calendar {
             id: row.get(0)?,
@@ -119,6 +135,7 @@ pub fn get_calendar_by_id(conn: &Connection, id: &str) -> SqlResult<Option<Calen
             url: row.get(2)?,
             color: row.get(3)?,
             ctag: row.get(4)?,
+            sync_token: row.get(5)?,
         })
     })?;
     match rows.next() {
@@ -130,6 +147,19 @@ pub fn get_calendar_by_id(conn: &Connection, id: &str) -> SqlResult<Option<Calen
 #[allow(dead_code)]
 pub fn delete_calendar(conn: &Connection, id: &str) -> SqlResult<()> {
     conn.execute("DELETE FROM calendars WHERE id = ?1", params![id])?;
+    Ok(())
+}
+
+/// Update only the sync_token for a specific calendar
+pub fn update_calendar_sync_token(
+    conn: &Connection,
+    cal_id: &str,
+    token: Option<&str>,
+) -> SqlResult<()> {
+    conn.execute(
+        "UPDATE calendars SET sync_token = ?1 WHERE id = ?2",
+        params![token, cal_id],
+    )?;
     Ok(())
 }
 
@@ -379,6 +409,40 @@ pub fn delete_event_by_base_uid(conn: &Connection, base_uid: &str) -> SqlResult<
 #[allow(dead_code)]
 pub fn delete_events_by_calendar(conn: &Connection, cal_id: &str) -> SqlResult<usize> {
     conn.execute("DELETE FROM events WHERE calendar_id = ?1", params![cal_id])
+}
+
+/// Delete events matching a list of server hrefs.
+/// Each href typically ends with `/{uid}.ics`, so we extract the UID and delete by it.
+/// Returns the total number of rows deleted.
+pub fn delete_events_by_hrefs(
+    conn: &Connection,
+    hrefs: &[String],
+    cal_id: &str,
+) -> SqlResult<usize> {
+    let mut total = 0;
+    for href in hrefs {
+        // Extract UID from href: the last path segment without .ics extension
+        let uid = extract_uid_from_href(href);
+        // Delete by base_uid to catch all recurring instances too
+        let count = conn.execute(
+            "DELETE FROM events WHERE (uid = ?1 OR base_uid = ?1) AND calendar_id = ?2",
+            params![uid, cal_id],
+        )?;
+        total += count;
+    }
+    Ok(total)
+}
+
+/// Extract an event UID from a CalDAV href.
+/// Hrefs typically look like `/path/to/calendar/eventuid.ics`
+fn extract_uid_from_href(href: &str) -> String {
+    let path = href.trim_end_matches('/');
+    if let Some(slash) = path.rfind('/') {
+        let segment = &path[slash + 1..];
+        segment.strip_suffix(".ics").unwrap_or(segment).to_string()
+    } else {
+        href.strip_suffix(".ics").unwrap_or(href).to_string()
+    }
 }
 
 // ── Sync state operations ──

@@ -67,6 +67,9 @@ pub struct Calendar {
     pub url: String,
     pub color: Option<String>,
     pub ctag: Option<String>,
+    /// Per-calendar sync token for incremental sync (RFC 6578)
+    #[serde(default)]
+    pub sync_token: Option<String>,
 }
 
 /// A cached calendar event (may be a recurring instance)

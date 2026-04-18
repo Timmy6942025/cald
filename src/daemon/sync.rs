@@ -8,7 +8,7 @@ use tracing::{debug, error, info, warn};
 use crate::caldav::{parse_ical_events_with_limit, CalDavClient};
 use crate::config;
 use crate::db;
-use crate::models::Config;
+use crate::models::{Calendar, Config};
 
 /// Maximum number of retry attempts for failed syncs
 const MAX_RETRIES: u32 = 3;
@@ -103,61 +103,12 @@ pub async fn run_daemon(config: Config) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
-/// Perform a full sync: discover calendars, fetch events, update cache.
-/// Uses incremental sync-token when available, falls back to full sync.
+/// Perform a sync: try incremental per-calendar, fall back to full sync per-calendar.
+///
+/// For each calendar, if we have a stored sync-token, we attempt an incremental
+/// sync-collection REPORT (RFC 6578). If the token is stale/invalid or the server
+/// doesn't support sync-collection, we fall back to a full fetch for that calendar.
 async fn do_sync(
-    client: &CalDavClient,
-    conn: &Arc<Mutex<rusqlite::Connection>>,
-    rrule_limit: usize,
-) -> Result<usize, Box<dyn std::error::Error>> {
-    // Try incremental sync first using sync-token
-    let sync_token = {
-        let conn_lock = conn.lock().map_err(|e| format!("DB lock error: {}", e))?;
-        db::get_sync_state(&conn_lock)?.sync_token
-    };
-
-    if let Some(token) = sync_token {
-        info!("Attempting incremental sync with token...");
-        match do_incremental_sync(client, conn, &token, rrule_limit).await {
-            Ok(count) => return Ok(count),
-            Err(e) => {
-                // This is expected — incremental sync is not yet implemented.
-                // Log at debug level to avoid misleading error messages.
-                debug!(
-                    "Incremental sync unavailable, falling back to full sync: {}",
-                    e
-                );
-            }
-        }
-    }
-
-    // Full sync fallback
-    do_full_sync(client, conn, rrule_limit).await
-}
-
-/// Perform an incremental sync using a sync-token.
-///
-/// TODO: Many CalDAV servers don't support sync-collection REPORT, so we always
-/// fall back to full sync for now. When servers support it, this should:
-/// 1. Send a sync-collection REPORT with the stored token
-/// 2. Parse the response for changed/deleted hrefs
-/// 3. Upsert/delete only the changed events in the DB
-/// 4. Store the new sync-token from the response
-///
-/// Note: The sync_token stored in the DB may be stale or from a server that
-/// no longer supports it, so falling back to full sync is expected and not an error.
-async fn do_incremental_sync(
-    _client: &CalDavClient,
-    _conn: &Arc<Mutex<rusqlite::Connection>>,
-    _token: &str,
-    _rrule_limit: usize,
-) -> Result<usize, Box<dyn std::error::Error>> {
-    // Not yet implemented — caller falls back to full sync automatically
-    Err("Incremental sync not yet implemented, full sync required".into())
-}
-
-/// Perform a full sync: discover calendars, fetch all events, update cache.
-async fn do_full_sync(
     client: &CalDavClient,
     conn: &Arc<Mutex<rusqlite::Connection>>,
     rrule_limit: usize,
@@ -166,61 +117,213 @@ async fn do_full_sync(
     let home_set = client.discover_home_set().await?;
     info!("Calendar home-set: {}", home_set);
 
-    // List calendars (network call, no DB lock)
-    let calendars = client.list_calendars(&home_set).await?;
-    let mut total_events = 0;
+    // List calendars from server (network call, no DB lock)
+    let server_calendars = client.list_calendars(&home_set).await?;
 
-    // Store calendars in DB (short lock)
+    // Load existing calendars from DB to get stored sync-tokens
+    let db_calendars: Vec<Calendar> = {
+        let conn_lock = conn.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        db::get_calendars(&conn_lock)?
+    };
+
+    // Merge server calendars into DB (preserving sync-tokens from existing records)
     {
         let conn_lock = conn.lock().map_err(|e| format!("DB lock error: {}", e))?;
-        for cal in &calendars {
-            db::upsert_calendar(&conn_lock, cal)?;
+        for cal in &server_calendars {
+            // Preserve existing sync_token if the calendar already exists
+            let existing_token = db_calendars
+                .iter()
+                .find(|c| c.id == cal.id)
+                .and_then(|c| c.sync_token.clone());
+            let cal_with_token = Calendar {
+                sync_token: existing_token,
+                ..cal.clone()
+            };
+            db::upsert_calendar(&conn_lock, &cal_with_token)?;
         }
     }
 
-    // Sync events for each calendar (network + DB, lock per calendar)
-    for cal in &calendars {
-        info!("Syncing calendar: {}", cal.name);
+    let mut total_events = 0usize;
 
-        // Fetch from server (no lock needed for network)
-        match client.sync_calendar_fetch(&cal.url).await {
-            Ok(responses) => {
-                // Parse and expand events, then store in DB (short lock)
-                let conn_lock = conn.lock().map_err(|e| format!("DB lock error: {}", e))?;
-                for resp in &responses {
-                    let events =
-                        parse_ical_events_with_limit(&resp.ical_data, &cal.id, rrule_limit);
-                    if events.len() == 1 && events[0].rrule.is_none() {
-                        // Non-recurring: simple upsert
-                        let mut evt = events.into_iter().next().unwrap();
-                        evt.etag = Some(resp.etag.clone());
-                        evt.ical_data = resp.ical_data.clone();
-                        db::upsert_event_preserving_sync(&conn_lock, &evt)?;
-                        total_events += 1;
-                    } else if let Some(base_uid) = events.first().map(|e| e.base_uid.clone()) {
-                        // Recurring: replace all instances for this base UID
-                        let mut expanded = events;
-                        for evt in &mut expanded {
-                            evt.etag = Some(resp.etag.clone());
-                            evt.ical_data = resp.ical_data.clone();
-                        }
-                        db::replace_event_instances(&conn_lock, &base_uid, &expanded)?;
-                        total_events += expanded.len();
-                    }
+    // Sync each calendar — try incremental first, fall back to full
+    for cal in &server_calendars {
+        let stored_token = db_calendars
+            .iter()
+            .find(|c| c.id == cal.id)
+            .and_then(|c| c.sync_token.clone());
+
+        if let Some(token) = stored_token {
+            let token_preview: String = token.chars().take(20).collect();
+            info!(
+                "Attempting incremental sync for '{}' (token: {}...)",
+                cal.name, token_preview
+            );
+
+            match do_incremental_sync(client, conn, cal, &token, rrule_limit).await {
+                Ok(count) => {
+                    info!("  Incremental sync: {} changes applied", count);
+                    total_events += count;
+                    continue;
                 }
-                info!("  {} events synced", responses.len());
-            }
-            Err(e) => {
-                error!("  Failed to sync {}: {}", cal.name, e);
+                Err(e) => {
+                    // Token may be stale, or server may not support sync-collection.
+                    // This is normal — fall back to full sync for this calendar.
+                    debug!(
+                        "Incremental sync failed for '{}', falling back to full: {}",
+                        cal.name, e
+                    );
+                }
             }
         }
+
+        // Full sync fallback for this calendar
+        info!("Full sync for calendar: {}", cal.name);
+        let count = do_full_calendar_sync(client, conn, cal, rrule_limit).await?;
+        total_events += count;
     }
 
     // Push any locally-created events to the server
+    push_unsynced_events(client, conn).await?;
+
+    // Update global sync state timestamp
+    {
+        let conn_lock = conn.lock().map_err(|e| format!("DB lock error: {}", e))?;
+        let now_ts = chrono::Local::now().timestamp();
+        // No longer using global sync_token — tokens are per-calendar
+        db::update_sync_state(&conn_lock, now_ts, None)?;
+    }
+
+    Ok(total_events)
+}
+
+/// Perform an incremental sync for a single calendar using sync-collection (RFC 6578).
+///
+/// 1. Send a sync-collection REPORT with the stored token
+/// 2. Parse the response for changed/deleted items and new sync-token
+/// 3. Upsert changed events, delete removed events
+/// 4. Store the new sync-token on the calendar
+async fn do_incremental_sync(
+    client: &CalDavClient,
+    conn: &Arc<Mutex<rusqlite::Connection>>,
+    cal: &Calendar,
+    token: &str,
+    rrule_limit: usize,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let result = client.sync_collection(&cal.url, token).await?;
+
+    let mut change_count = 0usize;
+
+    // Process changed/added events (short DB lock)
+    {
+        let conn_lock = conn.lock().map_err(|e| format!("DB lock error: {}", e))?;
+
+        for resp in &result.changed {
+            let events = parse_ical_events_with_limit(&resp.ical_data, &cal.id, rrule_limit);
+            if events.len() == 1 && events[0].rrule.is_none() {
+                // Non-recurring: simple upsert
+                let mut evt = events.into_iter().next().unwrap();
+                evt.etag = Some(resp.etag.clone());
+                evt.ical_data = resp.ical_data.clone();
+                db::upsert_event_preserving_sync(&conn_lock, &evt)?;
+                change_count += 1;
+            } else if let Some(base_uid) = events.first().map(|e| e.base_uid.clone()) {
+                // Recurring: replace all instances for this base UID
+                let mut expanded = events;
+                for evt in &mut expanded {
+                    evt.etag = Some(resp.etag.clone());
+                    evt.ical_data = resp.ical_data.clone();
+                }
+                db::replace_event_instances(&conn_lock, &base_uid, &expanded)?;
+                change_count += expanded.len();
+            }
+        }
+
+        // Process deleted events
+        if !result.deleted_hrefs.is_empty() {
+            let deleted = db::delete_events_by_hrefs(&conn_lock, &result.deleted_hrefs, &cal.id)?;
+            change_count += deleted;
+            debug!("  Deleted {} event instances", deleted);
+        }
+
+        // Store new sync-token on the calendar
+        if let Some(new_token) = &result.sync_token {
+            db::update_calendar_sync_token(&conn_lock, &cal.id, Some(new_token.as_str()))?;
+        }
+    }
+
+    Ok(change_count)
+}
+
+/// Perform a full sync for a single calendar: fetch all events, update cache.
+/// Also fetches and stores a sync-token for future incremental syncs.
+async fn do_full_calendar_sync(
+    client: &CalDavClient,
+    conn: &Arc<Mutex<rusqlite::Connection>>,
+    cal: &Calendar,
+    rrule_limit: usize,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut total_events = 0usize;
+
+    // Fetch from server (no lock needed for network)
+    match client.sync_calendar_fetch(&cal.url).await {
+        Ok(responses) => {
+            // Parse and expand events, then store in DB (short lock)
+            let conn_lock = conn.lock().map_err(|e| format!("DB lock error: {}", e))?;
+            for resp in &responses {
+                let events = parse_ical_events_with_limit(&resp.ical_data, &cal.id, rrule_limit);
+                if events.len() == 1 && events[0].rrule.is_none() {
+                    // Non-recurring: simple upsert
+                    let mut evt = events.into_iter().next().unwrap();
+                    evt.etag = Some(resp.etag.clone());
+                    evt.ical_data = resp.ical_data.clone();
+                    db::upsert_event_preserving_sync(&conn_lock, &evt)?;
+                    total_events += 1;
+                } else if let Some(base_uid) = events.first().map(|e| e.base_uid.clone()) {
+                    // Recurring: replace all instances for this base UID
+                    let mut expanded = events;
+                    for evt in &mut expanded {
+                        evt.etag = Some(resp.etag.clone());
+                        evt.ical_data = resp.ical_data.clone();
+                    }
+                    db::replace_event_instances(&conn_lock, &base_uid, &expanded)?;
+                    total_events += expanded.len();
+                }
+            }
+            info!("  {} events synced", responses.len());
+        }
+        Err(e) => {
+            error!("  Failed to sync {}: {}", cal.name, e);
+        }
+    }
+
+    // Fetch sync-token for this calendar (for incremental sync next time)
+    match client.get_sync_token(&cal.url).await {
+        Ok(Some(token)) => {
+            let conn_lock = conn.lock().map_err(|e| format!("DB lock error: {}", e))?;
+            db::update_calendar_sync_token(&conn_lock, &cal.id, Some(token.as_str()))?;
+            debug!("  Stored sync-token for '{}'", cal.name);
+        }
+        Ok(None) => {
+            debug!("  No sync-token available for '{}'", cal.name);
+        }
+        Err(e) => {
+            debug!("  Could not fetch sync-token for '{}': {}", cal.name, e);
+        }
+    }
+
+    Ok(total_events)
+}
+
+/// Push any locally-created/modified events to the server.
+async fn push_unsynced_events(
+    client: &CalDavClient,
+    conn: &Arc<Mutex<rusqlite::Connection>>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let unsynced = {
         let conn_lock = conn.lock().map_err(|e| format!("DB lock error: {}", e))?;
         db::get_unsynced_events(&conn_lock)?
     };
+
     for evt in &unsynced {
         let cal_opt = {
             let conn_lock = conn.lock().map_err(|e| format!("DB lock error: {}", e))?;
@@ -240,17 +343,7 @@ async fn do_full_sync(
         }
     }
 
-    // Try to get a sync-token for incremental sync next time
-    let new_token: Option<String> = None; // TODO: fetch from server via PROPFIND
-
-    // Update sync state (short lock)
-    {
-        let conn_lock = conn.lock().map_err(|e| format!("DB lock error: {}", e))?;
-        let now_ts = chrono::Local::now().timestamp();
-        db::update_sync_state(&conn_lock, now_ts, new_token.as_deref())?;
-    }
-
-    Ok(total_events)
+    Ok(())
 }
 
 /// Check for upcoming events and send notifications

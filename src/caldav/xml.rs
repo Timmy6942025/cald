@@ -67,7 +67,6 @@ pub fn calendar_query(start: &str, end: &str) -> String {
 }
 
 /// PROPFIND for sync-token based incremental sync
-#[allow(dead_code)]
 pub fn propfind_sync_token() -> String {
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
@@ -83,7 +82,6 @@ pub fn propfind_sync_token() -> String {
 }
 
 /// REPORT sync-collection for incremental changes
-#[allow(dead_code)]
 pub fn sync_collection(sync_token: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
@@ -363,7 +361,6 @@ pub fn parse_events(xml: &str, base_url: &str) -> Vec<EventResponse> {
 }
 
 /// Parse sync-token from a response
-#[allow(dead_code)]
 pub fn parse_sync_token(xml: &str) -> Option<String> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
@@ -398,4 +395,137 @@ pub fn parse_sync_token(xml: &str) -> Option<String> {
         buf.clear();
     }
     None
+}
+
+/// Parsed result from a sync-collection REPORT response (RFC 6578).
+/// Contains changed/added events, deleted hrefs, and the new sync-token.
+#[derive(Debug, Clone)]
+pub struct SyncCollectionResult {
+    /// New sync-token for the next incremental sync
+    pub sync_token: Option<String>,
+    /// Changed or added events (have calendar-data)
+    pub changed: Vec<EventResponse>,
+    /// Hrefs of deleted events (no calendar-data, typically 404 status)
+    pub deleted_hrefs: Vec<String>,
+}
+
+/// Parse a sync-collection REPORT response (RFC 6578).
+///
+/// This differs from `parse_events` because sync-collection responses include:
+/// - Changed/added items with `<propstat>` containing `<getetag>` and `<c:calendar-data>`
+/// - Deleted items with `<status>404 Not Found</status>` and no propstat/calendar-data
+/// - A top-level `<sync-token>` element (outside any `<response>`)
+pub fn parse_sync_collection(xml: &str, base_url: &str) -> SyncCollectionResult {
+    let mut sync_token: Option<String> = None;
+    let mut changed: Vec<EventResponse> = Vec::new();
+    let mut deleted_hrefs: Vec<String> = Vec::new();
+
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    // Per-response state
+    let mut current_href = String::new();
+    let mut current_etag = String::new();
+    let mut current_ical = String::new();
+    let mut in_response = false;
+    let mut in_propstat = false;
+    let mut in_calendardata = false;
+    let mut has_calendar_data = false;
+    let mut current_tag = String::new();
+    let mut buf = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let local = e.local_name();
+                let name = String::from_utf8_lossy(local.as_ref()).to_string();
+                match name.as_str() {
+                    "response" => {
+                        in_response = true;
+                        current_href.clear();
+                        current_etag.clear();
+                        current_ical.clear();
+                        has_calendar_data = false;
+                    }
+                    "propstat" => in_propstat = true,
+                    "calendar-data" => {
+                        in_calendardata = true;
+                        has_calendar_data = true;
+                    }
+                    // sync-token: text is captured in the Text event branch
+                    // via the `current_tag == "sync-token"` check below
+                    _ => {}
+                }
+                current_tag = name;
+            }
+            Ok(Event::End(e)) => {
+                let local = e.local_name();
+                let name = String::from_utf8_lossy(local.as_ref()).to_string();
+                match name.as_str() {
+                    "response" => {
+                        in_response = false;
+                        if !current_href.is_empty() {
+                            let href = if current_href.starts_with("http") {
+                                current_href.clone()
+                            } else {
+                                format!("{}{}", base_url.trim_end_matches('/'), current_href)
+                            };
+
+                            if has_calendar_data {
+                                // Changed/added event
+                                changed.push(EventResponse {
+                                    href,
+                                    etag: current_etag.clone(),
+                                    ical_data: current_ical.clone(),
+                                });
+                            } else {
+                                // Deleted event (no calendar-data, typically 404 status)
+                                deleted_hrefs.push(href);
+                            }
+                        }
+                    }
+                    "propstat" => in_propstat = false,
+                    "calendar-data" => in_calendardata = false,
+                    _ => {}
+                }
+                current_tag.clear();
+            }
+            Ok(Event::Text(e)) => {
+                if let Ok(text) = e.unescape() {
+                    if in_calendardata {
+                        current_ical.push_str(&text);
+                    } else if in_response {
+                        let val = text.trim().to_string();
+                        if !val.is_empty() {
+                            if current_tag == "href" {
+                                current_href = val;
+                            } else if in_propstat && current_tag == "getetag" {
+                                current_etag = val.trim_matches('"').to_string();
+                            }
+                            current_tag.clear();
+                        }
+                    } else if current_tag == "sync-token" {
+                        // Top-level sync-token
+                        let token = text.trim().to_string();
+                        if !token.is_empty() {
+                            sync_token = Some(token);
+                        }
+                    }
+                }
+            }
+            Ok(Event::CData(e)) if in_calendardata => {
+                current_ical.push_str(&String::from_utf8_lossy(e.as_ref()));
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    SyncCollectionResult {
+        sync_token,
+        changed,
+        deleted_hrefs,
+    }
 }

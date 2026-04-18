@@ -106,6 +106,7 @@ impl CalDavClient {
                 url: resp.href,
                 color: resp.calendar_color,
                 ctag: resp.ctag,
+                sync_token: None,
             });
         }
 
@@ -253,7 +254,6 @@ impl CalDavClient {
     }
 
     /// Fetch the sync token for a calendar (for incremental sync)
-    #[allow(dead_code)]
     pub async fn get_sync_token(
         &self,
         calendar_url: &str,
@@ -264,17 +264,16 @@ impl CalDavClient {
         Ok(xml::parse_sync_token(&body))
     }
 
-    /// Perform an incremental sync using a sync-token
-    #[allow(dead_code)]
+    /// Perform an incremental sync using a sync-token (RFC 6578).
+    /// Returns changed/added events, deleted hrefs, and the new sync-token.
     pub async fn sync_collection(
         &self,
         calendar_url: &str,
         sync_token: &str,
-    ) -> Result<Vec<xml::EventResponse>, Box<dyn std::error::Error>> {
+    ) -> Result<xml::SyncCollectionResult, Box<dyn std::error::Error>> {
         let query = xml::sync_collection(sync_token);
         let body = self.report(calendar_url, &query).await?;
-        let responses = xml::parse_events(&body, &self.base_url);
-        Ok(responses)
+        Ok(xml::parse_sync_collection(&body, &self.base_url))
     }
 
     // ── Internal HTTP methods ──
