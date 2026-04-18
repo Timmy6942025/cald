@@ -1,7 +1,10 @@
 //! Optional TUI for interactive agenda viewing
 
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event as CEvent, KeyCode, KeyEvent, MouseEvent, MouseEventKind},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event as CEvent, KeyCode, KeyEvent,
+        MouseEvent, MouseEventKind,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -23,6 +26,9 @@ use crate::models::Event;
 /// Number of events to scroll per PageUp/PageDown
 const PAGE_SIZE: usize = 10;
 
+/// Number of days to look ahead for the "Upcoming" view
+const UPCOMING_DAYS: i64 = 30;
+
 pub fn run_tui() -> Result<(), Box<dyn std::error::Error>> {
     // Setup terminal
     enable_raw_mode()?;
@@ -38,8 +44,10 @@ pub fn run_tui() -> Result<(), Box<dyn std::error::Error>> {
     let mut list_state = ListState::default();
     list_state.select(Some(0));
 
-    // View mode: 0 = week, 1 = today, 2 = all upcoming
+    // View mode: 0 = week, 1 = today, 2 = upcoming (30 days)
     let mut view_mode: u8 = 0;
+    // Flag to indicate whether events need to be reloaded from DB
+    let mut needs_reload = false;
 
     // Main loop
     loop {
@@ -49,7 +57,13 @@ pub fn run_tui() -> Result<(), Box<dyn std::error::Error>> {
         if crossterm::event::poll(Duration::from_millis(250))? {
             match event::read()? {
                 CEvent::Key(key) => {
-                    let result = handle_key(key, &events, &mut list_state, &mut view_mode);
+                    let result = handle_key(
+                        key,
+                        &events,
+                        &mut list_state,
+                        &mut view_mode,
+                        &mut needs_reload,
+                    );
                     if result.is_none() {
                         break;
                     }
@@ -57,9 +71,10 @@ pub fn run_tui() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(idx) = result.flatten() {
                         list_state.select(Some(idx));
                     }
-                    // Reload events if view mode changed (255 = no reload needed)
-                    if view_mode != 255 {
+                    // Reload events if flag was set
+                    if needs_reload {
                         reload_events(&conn, &mut events, &mut list_state, view_mode);
+                        needs_reload = false;
                     }
                 }
                 CEvent::Mouse(mouse) => {
@@ -83,8 +98,14 @@ pub fn run_tui() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Handle a key event. Returns None to quit, Some(idx) for the new selection.
-/// Sets view_mode to 255 when no reload is needed.
-fn handle_key(key: KeyEvent, events: &[Event], list_state: &mut ListState, view_mode: &mut u8) -> Option<Option<usize>> {
+/// Sets `needs_reload` to true when the event list should be refreshed from DB.
+fn handle_key(
+    key: KeyEvent,
+    events: &[Event],
+    list_state: &mut ListState,
+    view_mode: &mut u8,
+    needs_reload: &mut bool,
+) -> Option<Option<usize>> {
     match key.code {
         KeyCode::Char('q') | KeyCode::Esc => None,
         // Vim-style navigation
@@ -96,15 +117,13 @@ fn handle_key(key: KeyEvent, events: &[Event], list_state: &mut ListState, view_
             let selected = list_state.selected().unwrap_or(0);
             Some(Some(selected.saturating_sub(1)))
         }
-        KeyCode::Char('G') | KeyCode::End => {
-            Some(Some(events.len().saturating_sub(1)))
-        }
-        KeyCode::Char('g') | KeyCode::Home => {
-            Some(Some(0))
-        }
+        KeyCode::Char('G') | KeyCode::End => Some(Some(events.len().saturating_sub(1))),
+        KeyCode::Char('g') | KeyCode::Home => Some(Some(0)),
         KeyCode::PageDown => {
             let selected = list_state.selected().unwrap_or(0);
-            Some(Some((selected + PAGE_SIZE).min(events.len().saturating_sub(1))))
+            Some(Some(
+                (selected + PAGE_SIZE).min(events.len().saturating_sub(1)),
+            ))
         }
         KeyCode::PageUp => {
             let selected = list_state.selected().unwrap_or(0);
@@ -112,26 +131,26 @@ fn handle_key(key: KeyEvent, events: &[Event], list_state: &mut ListState, view_
         }
         KeyCode::Char('r') => {
             // Reload events (keep same view)
+            *needs_reload = true;
             Some(Some(list_state.selected().unwrap_or(0)))
-            // view_mode stays the same; reload will happen in main loop
         }
         // View switching
         KeyCode::Char('1') => {
             *view_mode = 0; // week view
+            *needs_reload = true;
             Some(Some(0))
         }
         KeyCode::Char('2') => {
             *view_mode = 1; // today view
+            *needs_reload = true;
             Some(Some(0))
         }
         KeyCode::Char('3') => {
-            *view_mode = 2; // upcoming (7 days) view
+            *view_mode = 2; // upcoming (30 days) view
+            *needs_reload = true;
             Some(Some(0))
         }
-        _ => {
-            *view_mode = 255; // no reload needed
-            Some(list_state.selected())
-        }
+        _ => Some(list_state.selected()),
     }
 }
 
@@ -155,8 +174,10 @@ fn handle_mouse(mouse: MouseEvent, events: &[Event], list_state: &mut ListState)
             // The event list starts at row 3 (after header)
             let clicked_row = mouse.row as usize;
             // Header is 3 rows, so event list starts at row 3
+            // Account for scroll offset so clicking maps correctly after scrolling
+            let scroll_offset = list_state.offset();
             if clicked_row >= 3 {
-                let idx = clicked_row.saturating_sub(3);
+                let idx = clicked_row.saturating_sub(3) + scroll_offset;
                 if idx < events.len() {
                     list_state.select(Some(idx));
                 }
@@ -167,38 +188,35 @@ fn handle_mouse(mouse: MouseEvent, events: &[Event], list_state: &mut ListState)
 }
 
 /// Reload events from the database based on the current view mode
-fn reload_events(conn: &rusqlite::Connection, events: &mut Vec<Event>, list_state: &mut ListState, view_mode: u8) {
-    let new_events = match view_mode {
-        0 => db::get_week_events(conn),
-        1 => db::get_today_events(conn),
-        2 => db::get_week_events(conn), // could extend to more days
-        _ => db::get_week_events(conn),
-    };
-
-    match new_events {
-        Ok(evts) => {
-            *events = evts;
-            // Keep selection in bounds
-            if list_state.selected().unwrap_or(0) >= events.len() {
-                list_state.select(Some(events.len().saturating_sub(1)));
-            }
-        }
-        Err(_) => {} // Keep current events on error
-    }
-}
-
-fn ui(
-    f: &mut Frame,
-    events: &[Event],
+fn reload_events(
+    conn: &rusqlite::Connection,
+    events: &mut Vec<Event>,
     list_state: &mut ListState,
     view_mode: u8,
 ) {
+    let new_events = match view_mode {
+        0 => db::get_week_events(conn),
+        1 => db::get_today_events(conn),
+        2 => db::get_upcoming_events(conn, UPCOMING_DAYS),
+        _ => db::get_week_events(conn),
+    };
+
+    if let Ok(evts) = new_events {
+        *events = evts;
+        // Keep selection in bounds
+        if list_state.selected().unwrap_or(0) >= events.len() {
+            list_state.select(Some(events.len().saturating_sub(1)));
+        }
+    } // Keep current events on error
+}
+
+fn ui(f: &mut Frame, events: &[Event], list_state: &mut ListState, view_mode: u8) {
     let size = f.area();
 
     // Layout: header + event list + detail pane
     let chunks = Layout::default()
         .constraints([
-            Constraint::Length(3),  // Header
+            Constraint::Length(3), // Header
             Constraint::Min(5),    // Event list
             Constraint::Length(8), // Detail pane
         ])
@@ -212,7 +230,8 @@ fn ui(
         _ => "Week",
     };
 
-    let title = Paragraph::new(Line::from(vec![
+    let title =
+        Paragraph::new(Line::from(vec![
         Span::styled(
             " 📅 CalD ",
             Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
@@ -226,7 +245,11 @@ fn ui(
             Style::default().fg(Color::DarkGray),
         ),
     ]))
-    .block(Block::default().borders(Borders::BOTTOM).style(Style::default().fg(Color::DarkGray)));
+        .block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .style(Style::default().fg(Color::DarkGray)),
+        );
     f.render_widget(title, chunks[0]);
 
     // Event list
@@ -252,23 +275,27 @@ fn ui(
             let style = if evt.is_past() {
                 Style::default().fg(Color::DarkGray)
             } else if evt.is_now() {
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(Color::White)
             };
 
             // Show recurring indicator
-            let recurring_marker = if evt.rrule.is_some() {
-                "🔄 "
-            } else {
-                ""
-            };
+            let recurring_marker = if evt.rrule.is_some() { "🔄 " } else { "" };
 
             ListItem::new(Line::from(vec![
                 Span::styled(format!("{} ", marker), Style::default()),
-                Span::styled(format!("{:12} ", time_str), Style::default().fg(Color::Cyan)),
+                Span::styled(
+                    format!("{:12} ", time_str),
+                    Style::default().fg(Color::Cyan),
+                ),
                 Span::styled(evt.summary.clone(), style),
-                Span::styled(recurring_marker.to_string(), Style::default().fg(Color::Magenta)),
+                Span::styled(
+                    recurring_marker.to_string(),
+                    Style::default().fg(Color::Magenta),
+                ),
             ]))
         })
         .collect();
@@ -307,9 +334,10 @@ fn ui(
             ]));
         }
         if let Some(desc) = &evt.description {
-            // Truncate long descriptions
-            let display_desc = if desc.len() > 200 {
-                format!("{}...", &desc[..200])
+            // Truncate long descriptions safely (char-aware to avoid panics on multi-byte UTF-8)
+            let display_desc = if desc.chars().count() > 200 {
+                let truncated: String = desc.chars().take(200).collect();
+                format!("{}...", truncated)
             } else {
                 desc.clone()
             };

@@ -18,6 +18,7 @@ const RRULE_HORIZON_DAYS: i64 = 730;
 /// Parse raw iCal data into a list of Event structs.
 /// For events with RRULE, generates recurring instances with UIDs of the form
 /// `{original_uid}_{start_timestamp}`.
+#[allow(dead_code)]
 pub fn parse_ical_events(ical_data: &str, calendar_id: &str) -> Vec<Event> {
     parse_ical_events_with_limit(ical_data, calendar_id, 100)
 }
@@ -72,7 +73,8 @@ pub fn parse_ical_events_with_limit(
                 let is_date = prop_part.contains("VALUE=DATE");
                 let tzid = extract_tzid(prop_part);
                 current.tzid = tzid;
-                current.start_time = parse_ical_datetime(value, is_date, current.tzid.as_deref(), &tz_map);
+                current.start_time =
+                    parse_ical_datetime(value, is_date, current.tzid.as_deref(), &tz_map);
                 current.all_day = is_date;
             } else if prop_part.starts_with("DTEND") {
                 let is_date = prop_part.contains("VALUE=DATE");
@@ -140,10 +142,8 @@ fn parse_vtimezones(lines: &[&str]) -> std::collections::HashMap<String, String>
         } else if line == "END:VTIMEZONE" {
             in_vtimezone = false;
             // Try to resolve the TZID to a chrono-tz identifier
-            if !current_tzid.is_empty() {
-                if resolve_tzid(&current_tzid).is_some() {
-                    map.insert(current_tzid.clone(), current_tzid.clone());
-                }
+            if !current_tzid.is_empty() && resolve_tzid(&current_tzid).is_some() {
+                map.insert(current_tzid.clone(), current_tzid.clone());
             }
         } else if in_vtimezone {
             if let Some(colon_pos) = line.find(':') {
@@ -242,7 +242,10 @@ fn parse_ical_datetime(
                 return Some(local_dt.timestamp());
             }
             // Fallback: warn and use system local timezone
-            warn!("Unrecognized TZID '{}', falling back to local timezone", tz_name);
+            warn!(
+                "Unrecognized TZID '{}', falling back to local timezone",
+                tz_name
+            );
         }
         return Some(Local.from_local_datetime(&dt).earliest()?.timestamp());
     }
@@ -337,6 +340,7 @@ fn build_and_expand_events(
 
     match freq {
         Some(RruleFreq::Daily) => {
+            let mut days_offset = 0i64;
             let mut occurrence_ts = start_time;
             let mut i = 0u32;
             while occurrence_ts <= horizon_ts {
@@ -345,7 +349,7 @@ fn build_and_expand_events(
                         break;
                     }
                 }
-                if i > rrule_limit as u32 {
+                if i >= rrule_limit as u32 {
                     break;
                 }
 
@@ -358,12 +362,14 @@ fn build_and_expand_events(
                 });
 
                 i += 1;
-                occurrence_ts += interval * 86400;
+                days_offset += interval;
+                occurrence_ts = advance_days(start_time, parsed.tzid.as_deref(), days_offset);
             }
         }
         Some(RruleFreq::Weekly) => {
             if byday.is_empty() {
                 // No BYDAY: same day of week, every interval weeks
+                let mut weeks_offset = 0i64;
                 let mut occurrence_ts = start_time;
                 let mut i = 0u32;
                 while occurrence_ts <= horizon_ts {
@@ -372,7 +378,7 @@ fn build_and_expand_events(
                             break;
                         }
                     }
-                    if i > rrule_limit as u32 {
+                    if i >= rrule_limit as u32 {
                         break;
                     }
 
@@ -385,32 +391,56 @@ fn build_and_expand_events(
                     });
 
                     i += 1;
-                    occurrence_ts += interval * 7 * 86400;
+                    weeks_offset += interval;
+                    occurrence_ts =
+                        advance_days(start_time, parsed.tzid.as_deref(), weeks_offset * 7);
                 }
             } else {
                 // With BYDAY: expand to specific days each week
-                let dtstart_dt = dtstart;
-                let start_weekday = dtstart_dt.weekday().num_days_from_monday() as i64;
-                let target_days: Vec<i64> = byday
+                // Use the local weekday of the start_time when TZID is available
+                let start_weekday = parsed
+                    .tzid
+                    .as_deref()
+                    .and_then(resolve_tzid)
+                    .and_then(|tz| tz.timestamp_opt(start_time, 0).earliest())
+                    .map(|dt| dt.weekday().num_days_from_monday() as i64)
+                    .unwrap_or_else(|| dtstart.weekday().num_days_from_monday() as i64);
+
+                let mut target_days: Vec<i64> = byday
                     .iter()
-                    .map(|d| day_to_weekday_offset(d))
+                    .filter_map(|d| day_to_weekday_offset(d))
                     .collect();
 
-                // Start from the beginning of the DTSTART week
-                let week_start_ts = start_time - (start_weekday * 86400);
-                let mut week_ts = week_start_ts;
-                let mut week_count = 0u32;
-                let mut i = 0u32;
+                // If no valid target days after filtering, fall back to start weekday
+                if target_days.is_empty() {
+                    target_days = vec![start_weekday];
+                }
 
-                while week_ts <= horizon_ts {
-                    if interval > 1 && week_count % interval as u32 != 0 && week_count > 0 {
-                        week_ts += 7 * 86400;
+                let mut week_count = 0i64;
+                let mut i = 0u32;
+                let mut occurrence_horizon = start_time;
+
+                while occurrence_horizon <= horizon_ts {
+                    if let Some(c) = count {
+                        if i >= c {
+                            break;
+                        }
+                    }
+                    if i >= rrule_limit as u32 {
+                        break;
+                    }
+
+                    if interval > 1 && week_count > 0 && week_count % interval != 0 {
                         week_count += 1;
+                        occurrence_horizon =
+                            advance_days(start_time, parsed.tzid.as_deref(), week_count * 7);
                         continue;
                     }
 
                     for &day_offset in &target_days {
-                        let occurrence_ts = week_ts + (day_offset * 86400);
+                        let total_days_offset = (week_count * 7) + (day_offset - start_weekday);
+                        let occurrence_ts =
+                            advance_days(start_time, parsed.tzid.as_deref(), total_days_offset);
                         // Skip occurrences before DTSTART
                         if occurrence_ts < start_time {
                             continue;
@@ -423,7 +453,7 @@ fn build_and_expand_events(
                                 break;
                             }
                         }
-                        if i > rrule_limit as u32 {
+                        if i >= rrule_limit as u32 {
                             break;
                         }
 
@@ -437,8 +467,9 @@ fn build_and_expand_events(
                         i += 1;
                     }
 
-                    week_ts += 7 * 86400;
                     week_count += 1;
+                    occurrence_horizon =
+                        advance_days(start_time, parsed.tzid.as_deref(), week_count * 7);
                 }
             }
         }
@@ -452,7 +483,7 @@ fn build_and_expand_events(
                         break;
                     }
                 }
-                if i > rrule_limit as u32 {
+                if i >= rrule_limit as u32 {
                     break;
                 }
 
@@ -481,7 +512,7 @@ fn build_and_expand_events(
                         break;
                     }
                 }
-                if i > rrule_limit as u32 {
+                if i >= rrule_limit as u32 {
                     break;
                 }
 
@@ -501,7 +532,10 @@ fn build_and_expand_events(
             }
         }
         None => {
-            debug!("Could not parse RRULE '{}', returning base event only", rrule_str);
+            debug!(
+                "Could not parse RRULE '{}', returning base event only",
+                rrule_str
+            );
             return vec![base_event];
         }
     }
@@ -511,6 +545,32 @@ fn build_and_expand_events(
     }
 
     events
+}
+
+/// Advance a UNIX timestamp by N calendar days in the original timezone.
+/// This preserves wall-clock time across DST transitions (e.g., a 9am event
+/// stays at 9am even when clocks spring forward or fall back).
+/// Falls back to simple UTC arithmetic when no TZID is available or resolvable.
+fn advance_days(ts: i64, tzid: Option<&str>, days: i64) -> i64 {
+    if let Some(tz_str) = tzid {
+        if let Some(tz) = resolve_tzid(tz_str) {
+            if let Some(dt) = tz.timestamp_opt(ts, 0).earliest() {
+                let date = dt.date_naive() + chrono::Duration::days(days);
+                let time = dt.time();
+                // Try earliest() first, then latest() for spring-forward gaps
+                // where the wall-clock time doesn't exist (e.g., 2:00am → 3:00am)
+                if let Some(new_dt) = tz
+                    .from_local_datetime(&date.and_time(time))
+                    .earliest()
+                    .or_else(|| tz.from_local_datetime(&date.and_time(time)).latest())
+                {
+                    return new_dt.timestamp();
+                }
+            }
+        }
+    }
+    // Fallback: simple UTC arithmetic (no DST issue for UTC)
+    ts + days * 86400
 }
 
 /// Advance a DateTime by N months, handling month-end overflow (e.g., Jan 31 + 1 month = Feb 28/29).
@@ -526,9 +586,16 @@ fn advance_months(dt: chrono::DateTime<Utc>, months: i64) -> chrono::DateTime<Ut
         year -= 1;
     }
     let day = dt.day().min(days_in_month(year, month as u32));
-    Utc.with_ymd_and_hms(year as i32, month as u32, day, dt.hour(), dt.minute(), dt.second())
-        .single()
-        .unwrap_or(dt)
+    Utc.with_ymd_and_hms(
+        year as i32,
+        month as u32,
+        day,
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+    )
+    .single()
+    .unwrap_or(dt)
 }
 
 /// Advance a DateTime by N years, handling leap day overflow.
@@ -536,7 +603,11 @@ fn advance_years(dt: chrono::DateTime<Utc>, years: i64) -> chrono::DateTime<Utc>
     let year = dt.year() + years as i32;
     let day = if dt.month() == 2 && dt.day() == 29 {
         // Adjust for non-leap years
-        if is_leap_year(year) { 29 } else { 28 }
+        if is_leap_year(year) {
+            29
+        } else {
+            28
+        }
     } else {
         dt.day()
     };
@@ -549,7 +620,13 @@ fn days_in_month(year: i64, month: u32) -> u32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        2 => if is_leap_year(year as i32) { 29 } else { 28 },
+        2 => {
+            if is_leap_year(year as i32) {
+                29
+            } else {
+                28
+            }
+        }
         _ => 30,
     }
 }
@@ -609,16 +686,20 @@ fn parse_rrule_count(rrule: &str) -> Option<u32> {
 }
 
 /// Convert a two-letter day abbreviation to a weekday offset (Monday = 0).
-fn day_to_weekday_offset(day: &str) -> i64 {
+/// Returns None for unrecognized or prefixed tokens (e.g., "1MO", "-1FR").
+fn day_to_weekday_offset(day: &str) -> Option<i64> {
     match day {
-        "MO" => 0,
-        "TU" => 1,
-        "WE" => 2,
-        "TH" => 3,
-        "FR" => 4,
-        "SA" => 5,
-        "SU" => 6,
-        _ => 0,
+        "MO" => Some(0),
+        "TU" => Some(1),
+        "WE" => Some(2),
+        "TH" => Some(3),
+        "FR" => Some(4),
+        "SA" => Some(5),
+        "SU" => Some(6),
+        _ => {
+            debug!("Unrecognized BYDAY token '{}', skipping", day);
+            None
+        }
     }
 }
 
@@ -651,12 +732,24 @@ fn unescape_ical(s: &str) -> String {
 }
 
 /// Generate minimal iCal VCALENDAR for a new event
-pub fn generate_ical_event(uid: &str, summary: &str, start: i64, end: i64, all_day: bool) -> String {
-    let start_dt = Utc.timestamp_opt(start, 0).single().unwrap_or_else(Utc::now);
+pub fn generate_ical_event(
+    uid: &str,
+    summary: &str,
+    start: i64,
+    end: i64,
+    all_day: bool,
+) -> String {
+    let start_dt = Utc
+        .timestamp_opt(start, 0)
+        .single()
+        .unwrap_or_else(Utc::now);
     let end_dt = Utc.timestamp_opt(end, 0).single().unwrap_or_else(Utc::now);
 
     let (start_fmt, end_fmt) = if all_day {
-        (start_dt.format("%Y%m%d").to_string(), end_dt.format("%Y%m%d").to_string())
+        (
+            start_dt.format("%Y%m%d").to_string(),
+            end_dt.format("%Y%m%d").to_string(),
+        )
     } else {
         (
             start_dt.format("%Y%m%dT%H%M%SZ").to_string(),
@@ -664,7 +757,11 @@ pub fn generate_ical_event(uid: &str, summary: &str, start: i64, end: i64, all_d
         )
     };
 
-    let dtstart_key = if all_day { "DTSTART;VALUE=DATE" } else { "DTSTART" };
+    let dtstart_key = if all_day {
+        "DTSTART;VALUE=DATE"
+    } else {
+        "DTSTART"
+    };
     let dtend_key = if all_day { "DTEND;VALUE=DATE" } else { "DTEND" };
 
     format!(
@@ -822,8 +919,14 @@ mod tests {
 
     #[test]
     fn test_extract_tzid() {
-        assert_eq!(extract_tzid("DTSTART;TZID=America/New_York"), Some("America/New_York".to_string()));
-        assert_eq!(extract_tzid("DTSTART;TZID=\"America/New_York\""), Some("America/New_York".to_string()));
+        assert_eq!(
+            extract_tzid("DTSTART;TZID=America/New_York"),
+            Some("America/New_York".to_string())
+        );
+        assert_eq!(
+            extract_tzid("DTSTART;TZID=\"America/New_York\""),
+            Some("America/New_York".to_string())
+        );
         assert_eq!(extract_tzid("DTSTART"), None);
         assert_eq!(extract_tzid("DTSTART;VALUE=DATE"), None);
     }

@@ -32,7 +32,11 @@ pub fn db_path() -> PathBuf {
 pub fn load_config() -> Result<Config, Box<dyn std::error::Error>> {
     let path = config_path();
     if !path.exists() {
-        return Err(format!("Config file not found: {}. Run `cald setup` first.", path.display()).into());
+        return Err(format!(
+            "Config file not found: {}. Run `cald setup` first.",
+            path.display()
+        )
+        .into());
     }
     let content = fs::read_to_string(&path)?;
     let mut config: Config = toml::from_str(&content)?;
@@ -45,6 +49,7 @@ pub fn load_config() -> Result<Config, Box<dyn std::error::Error>> {
 }
 
 /// Save config to disk, creating directories as needed
+#[allow(dead_code)]
 pub fn save_config(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
     let dir = config_dir();
     fs::create_dir_all(&dir)?;
@@ -53,8 +58,8 @@ pub fn save_config(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Generate a template config file
-pub fn generate_template() -> String {
+/// Generate a template config file string
+pub fn generate_template() -> Result<String, Box<dyn std::error::Error>> {
     let config = Config {
         server_url: "https://cloud.example.com/remote.php/dav".to_string(),
         username: "you@example.com".to_string(),
@@ -66,14 +71,11 @@ pub fn generate_template() -> String {
         allow_invalid_certs: false,
         rrule_limit: 100,
     };
-    let toml_str = toml::to_string_pretty(&config).unwrap_or_else(|e| {
-        eprintln!("Warning: failed to serialize default config: {}", e);
-        String::new()
-    });
-    format!(
+    let toml_str = toml::to_string_pretty(&config)?;
+    Ok(format!(
         "# CalD Configuration\n# See https://github.com/cald/cald for docs\n\n{}",
         toml_str
-    )
+    ))
 }
 
 /// Create default config file (for `cald setup`)
@@ -84,12 +86,13 @@ pub fn create_default_config() -> Result<PathBuf, Box<dyn std::error::Error>> {
     if path.exists() {
         return Ok(path);
     }
-    let template = generate_template();
+    let template = generate_template()?;
     fs::write(&path, template)?;
     Ok(path)
 }
 
 /// Well-known CalDAV URL patterns for auto-detection
+#[allow(dead_code)]
 pub fn detect_caldav_url(server: &str) -> Option<String> {
     // Common CalDAV endpoints
     let patterns = [
@@ -113,7 +116,9 @@ pub fn detect_caldav_url(server: &str) -> Option<String> {
     }
 
     // Try to guess based on the domain
-    let host = server.trim_start_matches("https://").trim_start_matches("http://");
+    let host = server
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
     if host.contains("icloud.com") {
         return Some("https://caldav.icloud.com".to_string());
     }

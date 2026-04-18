@@ -1,6 +1,6 @@
+use chrono::{Datelike, Local, TimeZone};
 use rusqlite::{params, Connection, Result as SqlResult};
 use std::path::Path;
-use chrono::{Datelike, Local, TimeZone};
 
 use crate::models::{Calendar, Event, SyncState};
 
@@ -57,29 +57,25 @@ fn run_migrations(conn: &Connection) -> SqlResult<()> {
         );
 
         INSERT OR IGNORE INTO sync_state (id) VALUES (1);
-        "
+        ",
     )?;
 
     // Migration: add base_uid column if missing (upgrade from v0.1)
-    let has_base_uid: bool = conn
-        .prepare("SELECT base_uid FROM events LIMIT 0")
-        .is_ok();
+    let has_base_uid: bool = conn.prepare("SELECT base_uid FROM events LIMIT 0").is_ok();
     if !has_base_uid {
         conn.execute_batch(
             "ALTER TABLE events ADD COLUMN base_uid TEXT NOT NULL DEFAULT '';
              UPDATE events SET base_uid = uid WHERE base_uid = '';
-             CREATE INDEX IF NOT EXISTS idx_events_base_uid ON events(base_uid);"
+             CREATE INDEX IF NOT EXISTS idx_events_base_uid ON events(base_uid);",
         )?;
     }
 
     // Migration: add rrule/tzid columns if missing
-    let has_rrule: bool = conn
-        .prepare("SELECT rrule FROM events LIMIT 0")
-        .is_ok();
+    let has_rrule: bool = conn.prepare("SELECT rrule FROM events LIMIT 0").is_ok();
     if !has_rrule {
         conn.execute_batch(
             "ALTER TABLE events ADD COLUMN rrule TEXT;
-             ALTER TABLE events ADD COLUMN tzid TEXT;"
+             ALTER TABLE events ADD COLUMN tzid TEXT;",
         )?;
     }
 
@@ -99,9 +95,8 @@ pub fn upsert_calendar(conn: &Connection, cal: &Calendar) -> SqlResult<()> {
 }
 
 pub fn get_calendars(conn: &Connection) -> SqlResult<Vec<Calendar>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, name, url, color, ctag FROM calendars ORDER BY name"
-    )?;
+    let mut stmt =
+        conn.prepare("SELECT id, name, url, color, ctag FROM calendars ORDER BY name")?;
     let rows = stmt.query_map([], |row| {
         Ok(Calendar {
             id: row.get(0)?,
@@ -115,9 +110,8 @@ pub fn get_calendars(conn: &Connection) -> SqlResult<Vec<Calendar>> {
 }
 
 pub fn get_calendar_by_id(conn: &Connection, id: &str) -> SqlResult<Option<Calendar>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, name, url, color, ctag FROM calendars WHERE id = ?1"
-    )?;
+    let mut stmt =
+        conn.prepare("SELECT id, name, url, color, ctag FROM calendars WHERE id = ?1")?;
     let mut rows = stmt.query_map(params![id], |row| {
         Ok(Calendar {
             id: row.get(0)?,
@@ -133,6 +127,7 @@ pub fn get_calendar_by_id(conn: &Connection, id: &str) -> SqlResult<Option<Calen
     }
 }
 
+#[allow(dead_code)]
 pub fn delete_calendar(conn: &Connection, id: &str) -> SqlResult<()> {
     conn.execute("DELETE FROM calendars WHERE id = ?1", params![id])?;
     Ok(())
@@ -149,11 +144,7 @@ pub fn upsert_event_preserving_sync(conn: &Connection, evt: &Event) -> SqlResult
     upsert_event_inner(conn, evt, true)
 }
 
-fn upsert_event_inner(
-    conn: &Connection,
-    evt: &Event,
-    preserve_sync_state: bool,
-) -> SqlResult<()> {
+fn upsert_event_inner(conn: &Connection, evt: &Event, preserve_sync_state: bool) -> SqlResult<()> {
     // When preserve_sync_state is true (server sync), pass NULL for needs_sync/notified
     // so the CASE expression keeps existing local values.
     // When false (local edit), pass the actual values.
@@ -179,9 +170,19 @@ fn upsert_event_inner(
             needs_sync=CASE WHEN ?14 IS NULL THEN needs_sync ELSE ?14 END,
             notified=CASE WHEN ?15 IS NULL THEN notified ELSE ?15 END",
         params![
-            evt.uid, evt.base_uid, evt.calendar_id, evt.summary, evt.description,
-            evt.location, evt.start_time, evt.end_time, evt.all_day as i32,
-            evt.etag, evt.ical_data, evt.rrule, evt.tzid,
+            evt.uid,
+            evt.base_uid,
+            evt.calendar_id,
+            evt.summary,
+            evt.description,
+            evt.location,
+            evt.start_time,
+            evt.end_time,
+            evt.all_day as i32,
+            evt.etag,
+            evt.ical_data,
+            evt.rrule,
+            evt.tzid,
             needs_sync_val,
             notified_val,
         ],
@@ -191,37 +192,43 @@ fn upsert_event_inner(
 
 /// Delete all recurring instances for a base UID, then upsert new ones.
 /// Used during sync to refresh expanded RRULE instances.
+/// Preserves both `notified` and `needs_sync` flags from existing instances.
 pub fn replace_event_instances(
     conn: &Connection,
     base_uid: &str,
     new_events: &[Event],
 ) -> SqlResult<()> {
-    // Collect existing notified states before deleting
-    let mut notified_map: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    // Collect existing notified and needs_sync states before deleting
+    let mut notified_map: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
+    let mut needs_sync_map: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
     {
-        let mut stmt = conn.prepare(
-            "SELECT uid, notified FROM events WHERE base_uid = ?1"
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT uid, notified, needs_sync FROM events WHERE base_uid = ?1")?;
         let rows = stmt.query_map(params![base_uid], |row| {
             let uid: String = row.get(0)?;
             let notified: i32 = row.get(1)?;
-            Ok((uid, notified != 0))
+            let needs_sync: i32 = row.get(2)?;
+            Ok((uid, notified != 0, needs_sync != 0))
         })?;
-        for row in rows {
-            if let Ok((uid, notified)) = row {
-                notified_map.insert(uid, notified);
-            }
+        for (uid, notified, needs_sync) in rows.filter_map(|r| r.ok()) {
+            notified_map.insert(uid.clone(), notified);
+            needs_sync_map.insert(uid, needs_sync);
         }
     }
 
     // Delete all instances with this base_uid
     conn.execute("DELETE FROM events WHERE base_uid = ?1", params![base_uid])?;
 
-    // Insert new instances, preserving notified state
+    // Insert new instances, preserving notified and needs_sync state
     for evt in new_events {
         let mut evt = evt.clone();
         if let Some(&notified) = notified_map.get(&evt.uid) {
             evt.notified = notified;
+        }
+        if let Some(&needs_sync) = needs_sync_map.get(&evt.uid) {
+            evt.needs_sync = needs_sync;
         }
         upsert_event(conn, &evt)?;
     }
@@ -229,30 +236,28 @@ pub fn replace_event_instances(
     Ok(())
 }
 
-pub fn get_events_in_range(
-    conn: &Connection,
-    start: i64,
-    end: i64,
-) -> SqlResult<Vec<Event>> {
+pub fn get_events_in_range(conn: &Connection, start: i64, end: i64) -> SqlResult<Vec<Event>> {
     let mut stmt = conn.prepare(
         "SELECT uid, base_uid, calendar_id, summary, description, location,
                 start_time, end_time, all_day, etag, ical_data, rrule, tzid, needs_sync, notified
          FROM events
          WHERE start_time < ?2 AND end_time > ?1
-         ORDER BY start_time"
+         ORDER BY start_time",
     )?;
-    let rows = stmt.query_map(params![start, end], |row| {
-        Ok(event_from_row(row))
-    })?;
+    let rows = stmt.query_map(params![start, end], |row| Ok(event_from_row(row)))?;
     rows.collect()
 }
 
 pub fn get_today_events(conn: &Connection) -> SqlResult<Vec<Event>> {
     let now = Local::now();
-    let start_of_day = now.date_naive().and_hms_opt(0, 0, 0)
+    let start_of_day = now
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
         .and_then(|dt| Local.from_local_datetime(&dt).earliest())
         .unwrap_or(now);
-    let end_of_day = now.date_naive().and_hms_opt(23, 59, 59)
+    let end_of_day = now
+        .date_naive()
+        .and_hms_opt(23, 59, 59)
         .and_then(|dt| Local.from_local_datetime(&dt).latest())
         .unwrap_or(now);
     get_events_in_range(conn, start_of_day.timestamp(), end_of_day.timestamp())
@@ -261,12 +266,16 @@ pub fn get_today_events(conn: &Connection) -> SqlResult<Vec<Event>> {
 pub fn get_week_events(conn: &Connection) -> SqlResult<Vec<Event>> {
     let now = Local::now();
     let week_start = now - chrono::Duration::days(now.weekday().num_days_from_monday() as i64);
-    let week_end = now + chrono::Duration::days(7 - now.weekday().num_days_from_monday() as i64);
+    let week_end = now + chrono::Duration::days(6 - now.weekday().num_days_from_monday() as i64);
 
-    let start_of_week = week_start.date_naive().and_hms_opt(0, 0, 0)
+    let start_of_week = week_start
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
         .and_then(|dt| Local.from_local_datetime(&dt).earliest())
         .unwrap_or(now);
-    let end_of_week = week_end.date_naive().and_hms_opt(23, 59, 59)
+    let end_of_week = week_end
+        .date_naive()
+        .and_hms_opt(23, 59, 59)
         .and_then(|dt| Local.from_local_datetime(&dt).latest())
         .unwrap_or(now);
     get_events_in_range(conn, start_of_week.timestamp(), end_of_week.timestamp())
@@ -280,12 +289,26 @@ pub fn search_events(conn: &Connection, query: &str) -> SqlResult<Vec<Event>> {
          FROM events
          WHERE summary LIKE ?1 OR description LIKE ?1 OR location LIKE ?1
          ORDER BY start_time DESC
-         LIMIT 50"
+         LIMIT 50",
     )?;
-    let rows = stmt.query_map(params![pattern], |row| {
-        Ok(event_from_row(row))
-    })?;
+    let rows = stmt.query_map(params![pattern], |row| Ok(event_from_row(row)))?;
     rows.collect()
+}
+
+/// Get events for the next N days (for the TUI "Upcoming" view)
+pub fn get_upcoming_events(conn: &Connection, days: i64) -> SqlResult<Vec<Event>> {
+    let now = Local::now();
+    let start_of_day = now
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .and_then(|dt| Local.from_local_datetime(&dt).earliest())
+        .unwrap_or(now);
+    let end_range = (now + chrono::Duration::days(days))
+        .date_naive()
+        .and_hms_opt(23, 59, 59)
+        .and_then(|dt| Local.from_local_datetime(&dt).latest())
+        .unwrap_or(now);
+    get_events_in_range(conn, start_of_day.timestamp(), end_range.timestamp())
 }
 
 pub fn get_upcoming_notifiable(conn: &Connection, within_minutes: i64) -> SqlResult<Vec<Event>> {
@@ -296,11 +319,9 @@ pub fn get_upcoming_notifiable(conn: &Connection, within_minutes: i64) -> SqlRes
                 start_time, end_time, all_day, etag, ical_data, rrule, tzid, needs_sync, notified
          FROM events
          WHERE start_time > ?1 AND start_time <= ?2 AND notified = 0 AND all_day = 0
-         ORDER BY start_time"
+         ORDER BY start_time",
     )?;
-    let rows = stmt.query_map(params![now_ts, cutoff], |row| {
-        Ok(event_from_row(row))
-    })?;
+    let rows = stmt.query_map(params![now_ts, cutoff], |row| Ok(event_from_row(row)))?;
     rows.collect()
 }
 
@@ -308,11 +329,9 @@ pub fn get_event_by_uid(conn: &Connection, uid: &str) -> SqlResult<Option<Event>
     let mut stmt = conn.prepare(
         "SELECT uid, base_uid, calendar_id, summary, description, location,
                 start_time, end_time, all_day, etag, ical_data, rrule, tzid, needs_sync, notified
-         FROM events WHERE uid = ?1"
+         FROM events WHERE uid = ?1",
     )?;
-    let mut rows = stmt.query_map(params![uid], |row| {
-        Ok(event_from_row(row))
-    })?;
+    let mut rows = stmt.query_map(params![uid], |row| Ok(event_from_row(row)))?;
     match rows.next() {
         Some(row) => Ok(Some(row?)),
         None => Ok(None),
@@ -320,7 +339,10 @@ pub fn get_event_by_uid(conn: &Connection, uid: &str) -> SqlResult<Option<Event>
 }
 
 pub fn mark_notified(conn: &Connection, uid: &str) -> SqlResult<()> {
-    conn.execute("UPDATE events SET notified = 1 WHERE uid = ?1", params![uid])?;
+    conn.execute(
+        "UPDATE events SET notified = 1 WHERE uid = ?1",
+        params![uid],
+    )?;
     Ok(())
 }
 
@@ -329,7 +351,7 @@ pub fn get_unsynced_events(conn: &Connection) -> SqlResult<Vec<Event>> {
     let mut stmt = conn.prepare(
         "SELECT uid, base_uid, calendar_id, summary, description, location,
                 start_time, end_time, all_day, etag, ical_data, rrule, tzid, needs_sync, notified
-         FROM events WHERE needs_sync = 1 AND uid = base_uid"
+         FROM events WHERE needs_sync = 1 AND uid = base_uid",
     )?;
     let rows = stmt.query_map([], |row| Ok(event_from_row(row)))?;
     rows.collect()
@@ -343,6 +365,7 @@ pub fn mark_synced(conn: &Connection, uid: &str, etag: &str) -> SqlResult<()> {
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn delete_event(conn: &Connection, uid: &str) -> SqlResult<()> {
     conn.execute("DELETE FROM events WHERE uid = ?1", params![uid])?;
     Ok(())
@@ -353,6 +376,7 @@ pub fn delete_event_by_base_uid(conn: &Connection, base_uid: &str) -> SqlResult<
     conn.execute("DELETE FROM events WHERE base_uid = ?1", params![base_uid])
 }
 
+#[allow(dead_code)]
 pub fn delete_events_by_calendar(conn: &Connection, cal_id: &str) -> SqlResult<usize> {
     conn.execute("DELETE FROM events WHERE calendar_id = ?1", params![cal_id])
 }
@@ -378,7 +402,11 @@ pub fn get_sync_state(conn: &Connection) -> SqlResult<SyncState> {
     }
 }
 
-pub fn update_sync_state(conn: &Connection, last_sync: i64, sync_token: Option<&str>) -> SqlResult<()> {
+pub fn update_sync_state(
+    conn: &Connection,
+    last_sync: i64,
+    sync_token: Option<&str>,
+) -> SqlResult<()> {
     let cal_count: i64 = conn.query_row("SELECT COUNT(*) FROM calendars", [], |r| r.get(0))?;
     let evt_count: i64 = conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
     conn.execute(
@@ -388,6 +416,7 @@ pub fn update_sync_state(conn: &Connection, last_sync: i64, sync_token: Option<&
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn reset_notifications(conn: &Connection) -> SqlResult<()> {
     // Reset notified flag for events that haven't started yet
     let now_ts = Local::now().timestamp();

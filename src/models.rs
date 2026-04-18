@@ -103,14 +103,16 @@ pub struct Event {
 impl Event {
     /// Get the start time as a local DateTime
     pub fn start_local(&self) -> DateTime<Local> {
-        Local.timestamp_opt(self.start_time, 0)
+        Local
+            .timestamp_opt(self.start_time, 0)
             .single()
             .unwrap_or_else(Local::now)
     }
 
     /// Get the end time as a local DateTime
     pub fn end_local(&self) -> DateTime<Local> {
-        Local.timestamp_opt(self.end_time, 0)
+        Local
+            .timestamp_opt(self.end_time, 0)
             .single()
             .unwrap_or_else(Local::now)
     }
@@ -126,9 +128,18 @@ impl Event {
                 format!("{} – {}", start.format("%Y-%m-%d"), end.format("%Y-%m-%d"))
             }
         } else if start.date_naive() == end.date_naive() {
-            format!("{} {}–{}", start.format("%Y-%m-%d"), start.format("%H:%M"), end.format("%H:%M"))
+            format!(
+                "{} {}–{}",
+                start.format("%Y-%m-%d"),
+                start.format("%H:%M"),
+                end.format("%H:%M")
+            )
         } else {
-            format!("{} – {}", start.format("%Y-%m-%d %H:%M"), end.format("%Y-%m-%d %H:%M"))
+            format!(
+                "{} – {}",
+                start.format("%Y-%m-%d %H:%M"),
+                end.format("%Y-%m-%d %H:%M")
+            )
         }
     }
 
@@ -144,6 +155,7 @@ impl Event {
     }
 
     /// Check if this event is today
+    #[allow(dead_code)]
     pub fn is_today(&self) -> bool {
         let today = Local::now().date_naive();
         self.start_local().date_naive() == today || self.end_local().date_naive() == today
@@ -169,7 +181,10 @@ impl SyncState {
     pub fn last_sync_formatted(&self) -> String {
         match self.last_sync {
             Some(ts) => {
-                let dt = Local.timestamp_opt(ts, 0).single().unwrap_or_else(Local::now);
+                let dt = Local
+                    .timestamp_opt(ts, 0)
+                    .single()
+                    .unwrap_or_else(Local::now);
                 dt.format("%Y-%m-%d %H:%M:%S").to_string()
             }
             None => "Never".to_string(),

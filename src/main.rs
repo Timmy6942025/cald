@@ -81,7 +81,7 @@ enum Commands {
         uid: String,
 
         /// New summary/title
-        #[arg(short, long)]
+        #[arg(short = 'S', long)]
         summary: Option<String>,
 
         /// New start time
@@ -166,7 +166,14 @@ async fn main() {
             end,
             location,
             remote,
-        } => cli::cmd_edit(&uid, summary.as_deref(), start.as_deref(), end.as_deref(), location.as_deref(), remote),
+        } => cli::cmd_edit(
+            &uid,
+            summary.as_deref(),
+            start.as_deref(),
+            end.as_deref(),
+            location.as_deref(),
+            remote,
+        ),
         Commands::Search { query } => cli::cmd_search(&query),
         Commands::Status => cli::cmd_status(),
         Commands::Sync => cli::cmd_sync(),
@@ -179,7 +186,9 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
-            daemon::run_daemon(cfg).await.map_err(|e| e as Box<dyn std::error::Error>)
+            daemon::run_daemon(cfg)
+                .await
+                .map_err(|e| e as Box<dyn std::error::Error>)
         }
         Commands::Tui => tui::run_tui().map_err(|e| e as Box<dyn std::error::Error>),
         Commands::Setup => cli::cmd_setup(),

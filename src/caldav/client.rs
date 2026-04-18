@@ -4,9 +4,9 @@ use chrono::{Local, TimeZone};
 use reqwest::{Client, Method, StatusCode};
 use tracing::{debug, info, warn};
 
-use crate::models::{Calendar, Config, Event};
 use crate::caldav::ical_parse;
 use crate::caldav::xml;
+use crate::models::{Calendar, Config, Event};
 
 pub struct CalDavClient {
     client: Client,
@@ -40,7 +40,10 @@ impl CalDavClient {
         let urls_to_try: Vec<String> = vec![
             format!("{}/.well-known/caldav", self.base_url),
             format!("{}/principals/{}/", self.base_url, self.config.username),
-            format!("{}/principals/users/{}/", self.base_url, self.config.username),
+            format!(
+                "{}/principals/users/{}/",
+                self.base_url, self.config.username
+            ),
             self.base_url.clone(),
         ];
 
@@ -65,10 +68,7 @@ impl CalDavClient {
         }
 
         // Fallback: construct a likely URL for Nextcloud
-        let fallback = format!(
-            "{}/calendars/{}/",
-            self.base_url, self.config.username
-        );
+        let fallback = format!("{}/calendars/{}/", self.base_url, self.config.username);
         warn!("Could not discover home-set, trying fallback: {}", fallback);
         Ok(fallback)
     }
@@ -80,7 +80,9 @@ impl CalDavClient {
     ) -> Result<Vec<Calendar>, Box<dyn std::error::Error>> {
         info!("Listing calendars from {}", home_set_url);
 
-        let body = self.propfind(home_set_url, &xml::propfind_calendars()).await?;
+        let body = self
+            .propfind(home_set_url, &xml::propfind_calendars())
+            .await?;
         let responses = xml::parse_calendars(&body, &self.base_url);
 
         let mut calendars = Vec::new();
@@ -146,6 +148,7 @@ impl CalDavClient {
 
     /// Sync events from a calendar and store in the database
     /// Uses upsert_event_preserving_sync to avoid overwriting local sync state
+    #[allow(dead_code)]
     pub async fn sync_calendar(
         &self,
         calendar: &Calendar,
@@ -202,11 +205,7 @@ impl CalDavClient {
             Ok(etag)
         } else {
             let body = response.text().await.unwrap_or_default();
-            Err(format!(
-                "Failed to create event: {} - {}",
-                status, body
-            )
-            .into())
+            Err(format!("Failed to create event: {} - {}", status, body).into())
         }
     }
 
@@ -217,11 +216,7 @@ impl CalDavClient {
         event_uid: &str,
         etag: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let event_url = format!(
-            "{}/{}.ics",
-            calendar_url.trim_end_matches('/'),
-            event_uid
-        );
+        let event_url = format!("{}/{}.ics", calendar_url.trim_end_matches('/'), event_uid);
 
         let response = self
             .client
@@ -242,6 +237,7 @@ impl CalDavClient {
     }
 
     /// Test connection to the CalDAV server
+    #[allow(dead_code)]
     pub async fn test_connection(&self) -> Result<bool, Box<dyn std::error::Error>> {
         let url = format!("{}/.well-known/caldav", self.base_url);
         let response = self
@@ -257,15 +253,19 @@ impl CalDavClient {
     }
 
     /// Fetch the sync token for a calendar (for incremental sync)
+    #[allow(dead_code)]
     pub async fn get_sync_token(
         &self,
         calendar_url: &str,
     ) -> Result<Option<String>, Box<dyn std::error::Error>> {
-        let body = self.propfind(calendar_url, &xml::propfind_sync_token()).await?;
+        let body = self
+            .propfind(calendar_url, &xml::propfind_sync_token())
+            .await?;
         Ok(xml::parse_sync_token(&body))
     }
 
     /// Perform an incremental sync using a sync-token
+    #[allow(dead_code)]
     pub async fn sync_collection(
         &self,
         calendar_url: &str,
@@ -279,11 +279,7 @@ impl CalDavClient {
 
     // ── Internal HTTP methods ──
 
-    async fn propfind(
-        &self,
-        url: &str,
-        body: &str,
-    ) -> Result<String, Box<dyn std::error::Error>> {
+    async fn propfind(&self, url: &str, body: &str) -> Result<String, Box<dyn std::error::Error>> {
         let response = self
             .client
             .request(Method::from_bytes(b"PROPFIND")?, url)
@@ -303,11 +299,7 @@ impl CalDavClient {
         Ok(response.text().await?)
     }
 
-    async fn report(
-        &self,
-        url: &str,
-        body: &str,
-    ) -> Result<String, Box<dyn std::error::Error>> {
+    async fn report(&self, url: &str, body: &str) -> Result<String, Box<dyn std::error::Error>> {
         let response = self
             .client
             .request(Method::from_bytes(b"REPORT")?, url)
@@ -350,6 +342,9 @@ fn md5_hash(s: &str) -> u64 {
 
 /// Format a UNIX timestamp as iCal UTC datetime (YYYYMMDDTHHMMSSZ)
 fn format_timestamp(ts: i64) -> String {
-    let dt = chrono::Utc.timestamp_opt(ts, 0).single().unwrap_or_else(chrono::Utc::now);
+    let dt = chrono::Utc
+        .timestamp_opt(ts, 0)
+        .single()
+        .unwrap_or_else(chrono::Utc::now);
     dt.format("%Y%m%dT%H%M%SZ").to_string()
 }

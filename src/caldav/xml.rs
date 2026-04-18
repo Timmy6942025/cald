@@ -67,6 +67,7 @@ pub fn calendar_query(start: &str, end: &str) -> String {
 }
 
 /// PROPFIND for sync-token based incremental sync
+#[allow(dead_code)]
 pub fn propfind_sync_token() -> String {
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
@@ -82,6 +83,7 @@ pub fn propfind_sync_token() -> String {
 }
 
 /// REPORT sync-collection for incremental changes
+#[allow(dead_code)]
 pub fn sync_collection(sync_token: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
@@ -262,6 +264,7 @@ pub fn parse_calendars(xml: &str, base_url: &str) -> Vec<CalendarResponse> {
 #[derive(Debug, Clone)]
 pub struct EventResponse {
     /// Event URL on the server (used for DELETE/PUT operations)
+    #[allow(dead_code)]
     pub href: String,
     pub etag: String,
     pub ical_data: String,
@@ -337,10 +340,8 @@ pub fn parse_events(xml: &str, base_url: &str) -> Vec<EventResponse> {
                             // href is a direct child of <response>, NOT inside <propstat>
                             if current_tag == "href" {
                                 current_href = val;
-                            } else if in_propstat {
-                                if current_tag == "getetag" {
-                                    current_etag = val.trim_matches('"').to_string();
-                                }
+                            } else if in_propstat && current_tag == "getetag" {
+                                current_etag = val.trim_matches('"').to_string();
                             }
                             // Clear current_tag after consuming text to prevent
                             // whitespace nodes from re-matching the previous tag
@@ -362,6 +363,7 @@ pub fn parse_events(xml: &str, base_url: &str) -> Vec<EventResponse> {
 }
 
 /// Parse sync-token from a response
+#[allow(dead_code)]
 pub fn parse_sync_token(xml: &str) -> Option<String> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
@@ -385,8 +387,8 @@ pub fn parse_sync_token(xml: &str) -> Option<String> {
                 }
             }
             Ok(Event::Text(e)) if in_token => {
-                if let Ok(text) = e.unescape() {
-                    return Some(text.trim().to_string());
+                if let Ok(text) = e.unescape().map(|t| t.trim().to_string()) {
+                    return Some(text);
                 }
             }
             Ok(Event::Eof) => break,

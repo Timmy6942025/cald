@@ -2,8 +2,8 @@
 
 use chrono::{Datelike, Local, TimeZone, Timelike};
 
-use crate::config;
 use crate::caldav::{ical_parse, CalDavClient};
+use crate::config;
 use crate::db;
 use crate::models::Event;
 
@@ -41,8 +41,8 @@ pub fn cmd_week() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let now = Local::now();
-    let week_start = (now - chrono::Duration::days(now.weekday().num_days_from_monday() as i64))
-        .format("%b %d");
+    let week_start =
+        (now - chrono::Duration::days(now.weekday().num_days_from_monday() as i64)).format("%b %d");
     let week_end = (now + chrono::Duration::days(6 - now.weekday().num_days_from_monday() as i64))
         .format("%b %d");
 
@@ -90,11 +90,11 @@ pub fn cmd_add(
             let next_hour = now
                 .with_minute(0)
                 .and_then(|t| t.with_second(0))
-                .and_then(|t: chrono::DateTime<Local>| {
+                .map(|t: chrono::DateTime<Local>| {
                     if t <= now {
-                        Some(t + chrono::Duration::hours(1))
+                        t + chrono::Duration::hours(1)
                     } else {
-                        Some(t)
+                        t
                     }
                 })
                 .unwrap_or_else(|| now + chrono::Duration::hours(1));
@@ -169,18 +169,17 @@ pub fn cmd_add(
                 println!("  ✅ Event created and synced: {}", summary);
             }
             Err(e) => {
-                println!("  ⚠️  Event saved locally (will sync when daemon runs): {}", summary);
+                println!(
+                    "  ⚠️  Event saved locally (will sync when daemon runs): {}",
+                    summary
+                );
                 println!("     Sync error: {}", e);
             }
         }
         Ok::<(), Box<dyn std::error::Error>>(())
     })?;
 
-    println!(
-        "  {} {}",
-        event.format_time_range(),
-        summary
-    );
+    println!("  {} {}", event.format_time_range(), summary);
     if let Some(loc) = location {
         println!("  📍 {}", loc);
     }
@@ -198,8 +197,8 @@ pub fn cmd_delete(uid: &str, remote: bool) -> Result<(), Box<dyn std::error::Err
     let conn = db::open_db(&db_path)?;
 
     // Check if event exists
-    let event = db::get_event_by_uid(&conn, uid)?
-        .ok_or_else(|| format!("Event '{}' not found", uid))?;
+    let event =
+        db::get_event_by_uid(&conn, uid)?.ok_or_else(|| format!("Event '{}' not found", uid))?;
 
     // If --remote flag or event has an etag, try to delete from server too
     if remote || event.etag.is_some() {
@@ -212,7 +211,10 @@ pub fn cmd_delete(uid: &str, remote: bool) -> Result<(), Box<dyn std::error::Err
                     match client.delete_event(&cal.url, &event.base_uid, etag).await {
                         Ok(()) => println!("  ✅ Deleted from server: {}", event.summary),
                         Err(e) => {
-                            println!("  ⚠️  Deleted locally but failed to delete from server: {}", e);
+                            println!(
+                                "  ⚠️  Deleted locally but failed to delete from server: {}",
+                                e
+                            );
                         }
                     }
                     Ok::<(), Box<dyn std::error::Error>>(())
@@ -246,8 +248,8 @@ pub fn cmd_edit(
     let db_path = config::db_path();
     let conn = db::open_db(&db_path)?;
 
-    let mut event = db::get_event_by_uid(&conn, uid)?
-        .ok_or_else(|| format!("Event '{}' not found", uid))?;
+    let mut event =
+        db::get_event_by_uid(&conn, uid)?.ok_or_else(|| format!("Event '{}' not found", uid))?;
 
     let mut changed = false;
 
@@ -259,10 +261,13 @@ pub fn cmd_edit(
         changed = true;
     }
 
+    // Parse end time once if provided, so we can validate start against it
+    let parsed_end = end.map(parse_datetime).transpose()?;
+
     if let Some(new_start) = start {
         let new_ts = parse_datetime(new_start)?;
         // Validate against existing (or already-updated) end time
-        let effective_end = end.map(|e| parse_datetime(e)).transpose()?.unwrap_or(event.end_time);
+        let effective_end = parsed_end.unwrap_or(event.end_time);
         if !event.all_day && new_ts >= effective_end {
             return Err("Start time must be before end time".into());
         }
@@ -270,8 +275,7 @@ pub fn cmd_edit(
         changed = true;
     }
 
-    if let Some(new_end) = end {
-        let new_ts = parse_datetime(new_end)?;
+    if let Some(new_ts) = parsed_end {
         if !event.all_day && new_ts <= event.start_time {
             return Err("End time must be after start time".into());
         }
@@ -382,12 +386,19 @@ pub fn cmd_status() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|e| e.start_time > now_ts)
         .count();
 
-    println!("\n  Today: {} events ({} upcoming)", today_events.len(), upcoming);
+    println!(
+        "\n  Today: {} events ({} upcoming)",
+        today_events.len(),
+        upcoming
+    );
 
     // Show unsynced events
     let unsynced = db::get_unsynced_events(&conn)?;
     if !unsynced.is_empty() {
-        println!("  ⚠️  Unsynced: {} events (run daemon to push)", unsynced.len());
+        println!(
+            "  ⚠️  Unsynced: {} events (run daemon to push)",
+            unsynced.len()
+        );
     }
 
     println!();
@@ -430,7 +441,9 @@ pub fn cmd_sync() -> Result<(), Box<dyn std::error::Error>> {
                     let mut cal_count = 0;
                     for resp in &responses {
                         let events = crate::caldav::parse_ical_events_with_limit(
-                            &resp.ical_data, &cal.id, cfg.rrule_limit,
+                            &resp.ical_data,
+                            &cal.id,
+                            cfg.rrule_limit,
                         );
                         if events.len() == 1 && events[0].rrule.is_none() {
                             let mut evt = events.into_iter().next().unwrap();
@@ -548,7 +561,11 @@ fn print_event(evt: &Event) {
         "🟢"
     };
 
-    let recurring = if evt.is_recurring_instance() { "🔄 " } else { "" };
+    let recurring = if evt.is_recurring_instance() {
+        "🔄 "
+    } else {
+        ""
+    };
 
     println!(
         "  {} {}{}  {}",
@@ -563,7 +580,11 @@ fn print_event(evt: &Event) {
     }
     if let Some(desc) = &evt.description {
         let short: String = desc.chars().take(80).collect();
-        println!("       💬 {}{}", short, if desc.len() > 80 { "…" } else { "" });
+        println!(
+            "       💬 {}{}",
+            short,
+            if desc.len() > 80 { "…" } else { "" }
+        );
     }
 }
 
@@ -584,7 +605,8 @@ fn parse_datetime(input: &str) -> Result<i64, Box<dyn std::error::Error>> {
         let time_part = input.strip_prefix("tomorrow").unwrap().trim();
         let date = (now + chrono::Duration::days(1)).date_naive();
         if time_part.is_empty() {
-            let dt = date.and_hms_opt(9, 0, 0)
+            let dt = date
+                .and_hms_opt(9, 0, 0)
                 .and_then(|d| Local.from_local_datetime(&d).earliest())
                 .unwrap_or(now);
             return Ok(dt.timestamp());
@@ -599,7 +621,8 @@ fn parse_datetime(input: &str) -> Result<i64, Box<dyn std::error::Error>> {
         if parts.len() > 1 {
             return parse_time_on_date(parts[1].trim(), date);
         }
-        let dt = date.and_hms_opt(9, 0, 0)
+        let dt = date
+            .and_hms_opt(9, 0, 0)
             .and_then(|d| Local.from_local_datetime(&d).earliest())
             .unwrap_or(now);
         return Ok(dt.timestamp());
@@ -618,24 +641,23 @@ fn parse_time_on_date(
     // Try HH:MM (24h)
     if let Ok(t) = chrono::NaiveTime::parse_from_str(time_str, "%H:%M") {
         let dt = date.and_time(t);
-        return Ok(
-            Local.from_local_datetime(&dt)
-                .earliest()
-                .unwrap_or(now)
-                .timestamp()
-        );
+        return Ok(Local
+            .from_local_datetime(&dt)
+            .earliest()
+            .unwrap_or(now)
+            .timestamp());
     }
 
     // Try H:MMam/pm or Ham/pm
     let time_str = time_str.trim();
-    let (time_part, ampm) = if time_str.ends_with("am") {
-        (&time_str[..time_str.len() - 2], "am")
-    } else if time_str.ends_with("pm") {
-        (&time_str[..time_str.len() - 2], "pm")
-    } else if time_str.ends_with("a") {
-        (&time_str[..time_str.len() - 1], "am")
-    } else if time_str.ends_with("p") {
-        (&time_str[..time_str.len() - 1], "pm")
+    let (time_part, ampm) = if let Some(s) = time_str.strip_suffix("am") {
+        (s, "am")
+    } else if let Some(s) = time_str.strip_suffix("pm") {
+        (s, "pm")
+    } else if let Some(s) = time_str.strip_suffix("a") {
+        (s, "am")
+    } else if let Some(s) = time_str.strip_suffix("p") {
+        (s, "pm")
     } else {
         (time_str, "")
     };
@@ -647,7 +669,8 @@ fn parse_time_on_date(
         let h: u32 = parts[0].parse()?;
         let m: u32 = parts[1].parse()?;
         let adjusted = adjust_hour(h, ampm);
-        let dt = date.and_hms_opt(adjusted, m, 0)
+        let dt = date
+            .and_hms_opt(adjusted, m, 0)
             .and_then(|d| Local.from_local_datetime(&d).earliest())
             .unwrap_or(now);
         return Ok(dt.timestamp());
@@ -655,7 +678,8 @@ fn parse_time_on_date(
 
     let mut hour: u32 = time_part.parse()?;
     hour = adjust_hour(hour, ampm);
-    let dt = date.and_hms_opt(hour, 0, 0)
+    let dt = date
+        .and_hms_opt(hour, 0, 0)
         .and_then(|d| Local.from_local_datetime(&d).earliest())
         .unwrap_or(now);
     Ok(dt.timestamp())

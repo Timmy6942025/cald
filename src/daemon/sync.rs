@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 use tokio::time::{self, Duration};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::caldav::{parse_ical_events_with_limit, CalDavClient};
 use crate::config;
@@ -45,7 +45,10 @@ pub async fn run_daemon(config: Config) -> Result<(), Box<dyn std::error::Error>
                     break;
                 }
                 let delay = RETRY_BASE_DELAY_SECS * 2u64.pow(retry_count - 1);
-                warn!("Initial sync failed (attempt {}): {}. Retrying in {}s...", retry_count, e, delay);
+                warn!(
+                    "Initial sync failed (attempt {}): {}. Retrying in {}s...",
+                    retry_count, e, delay
+                );
                 time::sleep(Duration::from_secs(delay)).await;
             }
         }
@@ -118,7 +121,12 @@ async fn do_sync(
         match do_incremental_sync(client, conn, &token, rrule_limit).await {
             Ok(count) => return Ok(count),
             Err(e) => {
-                warn!("Incremental sync failed, falling back to full sync: {}", e);
+                // This is expected — incremental sync is not yet implemented.
+                // Log at debug level to avoid misleading error messages.
+                debug!(
+                    "Incremental sync unavailable, falling back to full sync: {}",
+                    e
+                );
             }
         }
     }
@@ -135,13 +143,17 @@ async fn do_sync(
 /// 2. Parse the response for changed/deleted hrefs
 /// 3. Upsert/delete only the changed events in the DB
 /// 4. Store the new sync-token from the response
+///
+/// Note: The sync_token stored in the DB may be stale or from a server that
+/// no longer supports it, so falling back to full sync is expected and not an error.
 async fn do_incremental_sync(
     _client: &CalDavClient,
     _conn: &Arc<Mutex<rusqlite::Connection>>,
     _token: &str,
     _rrule_limit: usize,
 ) -> Result<usize, Box<dyn std::error::Error>> {
-    Err("Sync-collection not yet implemented".into())
+    // Not yet implemented — caller falls back to full sync automatically
+    Err("Incremental sync not yet implemented, full sync required".into())
 }
 
 /// Perform a full sync: discover calendars, fetch all events, update cache.
@@ -176,7 +188,8 @@ async fn do_full_sync(
                 // Parse and expand events, then store in DB (short lock)
                 let conn_lock = conn.lock().map_err(|e| format!("DB lock error: {}", e))?;
                 for resp in &responses {
-                    let events = parse_ical_events_with_limit(&resp.ical_data, &cal.id, rrule_limit);
+                    let events =
+                        parse_ical_events_with_limit(&resp.ical_data, &cal.id, rrule_limit);
                     if events.len() == 1 && events[0].rrule.is_none() {
                         // Non-recurring: simple upsert
                         let mut evt = events.into_iter().next().unwrap();
